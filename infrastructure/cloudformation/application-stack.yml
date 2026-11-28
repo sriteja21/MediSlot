@@ -141,6 +141,17 @@ Resources:
         Project: MediSlot
         Environment: !Ref Environment
 
+  WaitlistHoldDurationParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/MediSlot/${Environment}/waitlist/hold-seconds"
+      Type: String
+      Value: "120"
+      Description: Duration of a waitlist seat offer in seconds.
+      Tags:
+        Project: MediSlot
+        Environment: !Ref Environment
+
   # ==========================================================
   # SHARED PYTHON LAMBDA LAYER
   #
@@ -1069,9 +1080,7 @@ Resources:
       Handler: handler.lambda_handler
       Timeout: 60
       MemorySize: 256
-      Role:
-        Fn::ImportValue:
-          !Sub "MediSlot-ApiLambdaRoleArn-${Environment}"
+      Role: !GetAtt MediSlotWaitlistPromoterRole.Arn
       VpcConfig:
         SecurityGroupIds:
           - Fn::ImportValue:
@@ -1092,6 +1101,7 @@ Resources:
           SLOTS_TABLE:
             Fn::ImportValue:
               !Sub "MediSlot-SlotsV2TableName-${Environment}"
+          WAITLIST_HOLD_DURATION_PARAMETER_NAME: !Ref WaitlistHoldDurationParameter
           EVENT_BUS_NAME: !Ref MediSlotEventBus
       Events:
         WaitlistEvents:
@@ -1110,9 +1120,7 @@ Resources:
       Handler: handler.lambda_handler
       Timeout: 60
       MemorySize: 256
-      Role:
-        Fn::ImportValue:
-          !Sub "MediSlot-ApiLambdaRoleArn-${Environment}"
+      Role: !GetAtt MediSlotWaitlistSweeperRole.Arn
       VpcConfig:
         SecurityGroupIds:
           - Fn::ImportValue:
@@ -1139,6 +1147,113 @@ Resources:
           Type: ScheduleV2
           Properties:
             ScheduleExpression: rate(1 minute)
+
+  MediSlotWaitlistPromoterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "MediSlot-WaitlistPromoterRole-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+      Policies:
+        - PolicyName: !Sub "MediSlot-WaitlistPromoterResources-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ConsumeWaitlistEvents
+                Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource: !GetAtt WaitlistEventsQueue.Arn
+              - Sid: ManageWaitlistQueue
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:DeleteItem
+                Resource:
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-WaitlistTableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-WaitlistTableArn-${Environment}"
+              - Sid: CreateWaitlistOffers
+                Effect: Allow
+                Action: dynamodb:PutItem
+                Resource:
+                  Fn::ImportValue:
+                    !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
+              - Sid: ManageSlotHolds
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                Resource:
+                  Fn::ImportValue:
+                    !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+              - Sid: PublishWaitlistEvents
+                Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt MediSlotEventBus.Arn
+              - Sid: ReadWaitlistAndDatabaseParameters
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DatabaseCredentialsParameterName}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/MediSlot/${Environment}/waitlist/hold-seconds"
+              - Sid: DecryptDatabaseCredentials
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "ssm.${AWS::Region}.${AWS::URLSuffix}"
+
+  MediSlotWaitlistSweeperRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "MediSlot-WaitlistSweeperRole-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+      Policies:
+        - PolicyName: !Sub "MediSlot-WaitlistSweeperResources-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ExpireWaitlistOffers
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:UpdateItem
+                Resource:
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
+              - Sid: PublishWaitlistEvents
+                Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt MediSlotEventBus.Arn
 
   BookingDlqAlarm:
     Type: AWS::CloudWatch::Alarm
