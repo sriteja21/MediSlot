@@ -6,70 +6,76 @@
 <section class="patient-screen" data-patient-page="appointments">
   <header class="page-header">
     <div>
-      <p class="patient-eyebrow">YOUR CARE</p>
       <h1 class="page-title">Appointments</h1>
-      <p class="page-subtitle">Review and manage your appointments.</p>
+      <p class="page-subtitle">Reschedule up to twice, until 6 hours before a visit.</p>
     </div>
-    <button type="button" class="btn btn-secondary btn-sm" id="refreshAppointments">Refresh</button>
+    <div class="page-actions">
+      <button type="button" class="btn btn-secondary btn-sm" id="refreshAppointments">Refresh</button>
+      <a class="btn btn-primary btn-sm" href="{{ url_for('patient_doctors') }}">Book a visit</a>
+    </div>
   </header>
 
-  <section>
-    <div class="patient-filter-bar">
-      <label>Search visits
-        <input type="search" id="appointmentSearch" placeholder="Doctor, hospital or consultation">
-      </label>
-      <label>Status
-        <select id="appointmentStatusFilter">
-          <option value="">All statuses</option>
-          <option value="CONFIRMED">Confirmed</option>
-          <option value="COMPLETED">Completed</option>
-          <option value="CANCELLED">Cancelled</option>
-          <option value="CANCELLED_BY_PATIENT">Cancelled by me</option>
-          <option value="CANCELLED_BY_DOCTOR">Cancelled by doctor</option>
-        </select>
-      </label>
-      <label>From
-        <input type="date" id="appointmentDateFrom">
-      </label>
-      <label>To
-        <input type="date" id="appointmentDateTo">
-      </label>
-      <button type="button" class="btn btn-secondary btn-sm" id="clearAppointmentFilters">Clear filters</button>
+  <div class="filter-bar">
+    <div class="segment-control" role="group" aria-label="Show appointments">
+      <button type="button" class="btn btn-sm active" data-appointment-view="upcoming" aria-pressed="true">Upcoming<span id="appointmentCount-upcoming"></span></button>
+      <button type="button" class="btn btn-sm" data-appointment-view="past" aria-pressed="false">Past<span id="appointmentCount-past"></span></button>
+      <button type="button" class="btn btn-sm" data-appointment-view="cancelled" aria-pressed="false">Cancelled<span id="appointmentCount-cancelled"></span></button>
     </div>
-    <div id="patientAppointmentsError" class="patient-inline-error" role="alert" hidden></div>
-    <div id="patientAppointmentsLoading" class="patient-loading"><span class="spinner"></span><span>Loading visits...</span></div>
-    <div id="patientAppointmentsContainer" class="patient-table-wrap" hidden>
-      <table class="table patient-table">
-        <thead><tr><th>Date</th><th>Doctor</th><th>Hospital</th><th>Consultation</th><th>Status</th><th>Payment</th><th>Refund</th><th>Actions</th></tr></thead>
-        <tbody id="patientAppointmentsBody"></tbody>
-      </table>
-    </div>
-    <div id="patientAppointmentsEmpty" class="patient-empty" hidden>No visits match these filters.</div>
-  </section>
+    <label class="sr-only" for="appointmentSearch">Search appointments</label>
+    <input type="search" id="appointmentSearch" class="form-control filter-search" placeholder="Search doctor or hospital">
+  </div>
 
+  <div id="patientAppointmentsError" class="patient-inline-error" role="alert" hidden></div>
+  <div id="patientAppointmentsLoading" class="patient-loading"><span class="spinner"></span><span>Loading appointments…</span></div>
+  <div id="patientAppointmentsContainer" class="patient-table-wrap" hidden>
+    <table class="table patient-table">
+      <thead><tr><th>When</th><th>Doctor</th><th>Visit</th><th>Status</th><th class="actions"><span class="sr-only">Actions</span></th></tr></thead>
+      <tbody id="patientAppointmentsBody"></tbody>
+    </table>
+  </div>
+  <div id="patientAppointmentsEmpty" class="patient-empty" hidden></div>
 </section>
 
 <dialog class="patient-dialog patient-refund-dialog" id="refundPreviewDialog" aria-labelledby="refundDialogTitle">
   <div class="patient-dialog-header">
     <div>
-      <p class="patient-eyebrow">CANCELLATION PREVIEW</p>
-      <h2 id="refundDialogTitle">Review cancellation</h2>
+      <h2 id="refundDialogTitle">Cancel this appointment?</h2>
     </div>
     <button type="button" class="patient-dialog-close" data-close-refund aria-label="Close dialog">&times;</button>
   </div>
   <div class="patient-dialog-body">
-    <p class="patient-dialog-lead">Please review the estimate before cancelling this visit.</p>
     <div class="patient-refund-summary">
       <div><span>Appointment</span><strong id="refundAppointmentTime">—</strong></div>
       <div><span>Estimated refund</span><strong id="refundAmount">—</strong></div>
-      <div><span>Refund tier</span><strong id="refundTier">—</strong></div>
+      <div><span>Why</span><strong id="refundTier">—</strong></div>
     </div>
-    <p class="patient-dialog-note">This is an estimate for clinic processing. MediSlot does not charge or refund payments.</p>
+    <p class="patient-dialog-note">Refunds are settled by the clinic. The seat goes to the next patient on the waitlist.</p>
     <div id="refundDialogError" class="patient-inline-error" role="alert" hidden></div>
   </div>
   <div class="patient-dialog-footer">
     <button type="button" class="btn btn-secondary" data-close-refund>Keep appointment</button>
-    <button type="button" class="btn btn-danger" id="confirmAppointmentCancellation">Cancel appointment</button>
+    <button type="button" class="btn btn-danger" id="confirmAppointmentCancellation">Yes, cancel</button>
+  </div>
+</dialog>
+<dialog class="patient-dialog" id="rescheduleDialog" aria-labelledby="rescheduleDialogTitle">
+  <div class="patient-dialog-header">
+    <div>
+      <h2 id="rescheduleDialogTitle">Choose a new time</h2>
+    </div>
+    <button type="button" class="patient-dialog-close" data-close-reschedule aria-label="Close dialog">&times;</button>
+  </div>
+  <div class="patient-dialog-body">
+    <div class="patient-refund-summary">
+      <div><span>Current</span><strong id="rescheduleCurrent">—</strong></div>
+      <div><span>Allowance</span><strong id="rescheduleRemaining">—</strong></div>
+    </div>
+    <p class="patient-dialog-note">Your current seat is kept until the new one is confirmed, so you are never left without an appointment.</p>
+    <div id="rescheduleSlots" class="patient-reschedule-slots" role="group" aria-label="Open times"></div>
+    <div id="rescheduleError" class="patient-inline-error" role="alert" hidden></div>
+  </div>
+  <div class="patient-dialog-footer">
+    <button type="button" class="btn btn-secondary" data-close-reschedule>Keep current time</button>
+    <button type="button" class="btn btn-primary" id="confirmReschedule" disabled>Confirm new time</button>
   </div>
 </dialog>
 {% endblock %}

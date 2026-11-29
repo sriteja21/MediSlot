@@ -1,6 +1,8 @@
 const DOCTORS_PER_PAGE = 8;
 const AVAILABILITY_WINDOW_DAYS = 30;
 const PENDING_BOOKING_STORAGE_KEY = 'medislotPendingBooking';
+const RESCHEDULE_CUTOFF_HOURS = 6;
+const MAX_RESCHEDULES = 2;
 let doctorPage = 1;
 let doctorTotal = 0;
 let selectedDoctor = null;
@@ -119,7 +121,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const page = screen.dataset.patientPage;
   if (page === 'dashboard') loadDashboard();
-  else loadPatientIdentity();
+  else {
+    loadPatientIdentity();
+    if (page !== 'waitlists') refreshOfferBadge();
+  }
 
   if (page === 'profile') initializePatientProfile();
   if (page === 'doctors') initializeDoctorSearch();
@@ -134,6 +139,8 @@ document.addEventListener('DOMContentLoaded', () => {
     loadAppointments();
   }
   if (page === 'payments') initializePatientPayments();
+  if (page === 'waitlists') initializeWaitlists();
+  if (page === 'notifications') initializeNotifications();
 });
 
 async function loadPatientIdentity() {
@@ -153,37 +160,82 @@ async function loadDashboard() {
   loading.hidden = false;
   error.hidden = true;
   empty.hidden = true;
+  list.hidden = true;
   list.innerHTML = '';
+  document.getElementById('patientDashboardDate').textContent = new Date().toLocaleDateString(undefined, {
+    weekday: 'long', month: 'long', day: 'numeric',
+  });
+
+  refreshOfferBadge().then(offers => {
+    if (!offers.length) return;
+    const soonest = offers.reduce((a, b) => (Number(a.expires_at) < Number(b.expires_at) ? a : b));
+    const minutes = Math.max(1, Math.round((Number(soonest.expires_at) * 1000 - Date.now()) / 60000));
+    document.getElementById('dashboardOfferText').textContent =
+      `${formatVisitTime(soonest.slot_start)} · accept within about ${minutes} min`;
+    document.getElementById('dashboardOfferCallout').hidden = false;
+  });
 
   try {
     const data = await fetchJson('/api/patient/dashboard');
-    setPatientName(data.patient?.full_name);
-    document.getElementById('patientDashboardGreeting').textContent = data.patient?.full_name
-      ? `Hello, ${data.patient.full_name}`
-      : 'Patient dashboard';
-    document.getElementById('upcomingCount').textContent = data.upcoming_appointments_count ?? 0;
+    const name = data.patient?.full_name;
+    setPatientName(name);
+    const hour = new Date().getHours();
+    const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
+    document.getElementById('patientDashboardGreeting').textContent =
+      name ? `${greeting}, ${name.split(/\s+/)[0]}` : greeting;
+
     const appointments = data.appointments || [];
     const upcoming = appointments.filter(item =>
       item.status === 'CONFIRMED' && new Date(normalizeDateTime(item.slot_start_utc)) >= new Date()
     ).sort((a, b) => new Date(normalizeDateTime(a.slot_start_utc)) - new Date(normalizeDateTime(b.slot_start_utc)));
-    const nextAppointment = upcoming[0];
-    document.getElementById('nextAppointmentContent').innerHTML = nextAppointment
-      ? `<strong>${escapeHtml(nextAppointment.doctor_name || 'Doctor')}</strong>
-         <span>${escapeHtml(formatDateTime(nextAppointment.slot_start_utc))}</span>
-         <span>${escapeHtml(nextAppointment.hospital_name || '')}</span>`
-      : '<span>No upcoming visits</span><a class="patient-text-link" href="/patient/doctors">Find a doctor</a>';
+    const completed = appointments.filter(item => item.status === 'COMPLETED').length;
+    document.getElementById('upcomingCount').textContent = upcoming.length;
+    document.getElementById('completedCount').textContent =
+      completed ? `${completed} completed so far` : 'Confirmed and ahead of you';
+
+    const next = upcoming[0];
+    const nextCard = document.getElementById('nextAppointmentContent');
+    if (next) {
+      nextCard.innerHTML = `
+        <strong>${escapeHtml(formatVisitTime(next.slot_start_utc))}</strong>
+        <span>${escapeHtml(next.doctor_name || 'Doctor')} · ${escapeHtml(next.consultation_type || 'Consultation')}</span>
+        <span>${escapeHtml(next.hospital_name || '')}</span>`;
+      const details = document.createElement('button');
+      details.type = 'button';
+      details.className = 'btn btn-secondary btn-sm';
+      details.textContent = 'View details';
+      details.addEventListener('click', () => showAppointmentDetails(next));
+      nextCard.appendChild(details);
+    } else {
+      nextCard.innerHTML = '<strong>No visit booked</strong><span>When you book, it will show here.</span>';
+    }
 
     if (!upcoming.length) {
       empty.hidden = false;
       return;
     }
-    upcoming.slice(0, 4).forEach(appointment => list.appendChild(createAppointmentItem(appointment)));
+    upcoming.slice(1, 6).forEach(appointment => list.appendChild(createAppointmentItem(appointment)));
+    list.hidden = upcoming.length < 2;
+    if (upcoming.length < 2) {
+      empty.hidden = false;
+      empty.querySelector('.empty-title').textContent = 'Nothing else booked';
+      empty.querySelector('.empty-desc').textContent = 'Your next visit is shown above.';
+    }
   } catch (errorValue) {
     error.textContent = errorValue.message || 'Could not load your dashboard.';
     error.hidden = false;
   } finally {
     loading.hidden = true;
   }
+}
+
+/* "Tue, 4 Dec · 11:00 AM" — compact, and the user's own timezone. */
+function formatVisitTime(value) {
+  const date = new Date(normalizeDateTime(value));
+  if (Number.isNaN(date.getTime())) return String(value || '');
+  const day = date.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+  const time = date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  return `${day} · ${time}`;
 }
 
 function initializeDoctorSearch() {
@@ -256,8 +308,7 @@ async function loadDoctors() {
     const doctors = data.doctors || [];
     doctorTotal = Number(data.total || 0);
     document.getElementById('doctorResultCount').textContent = doctorTotal
-      ? `${doctorTotal} doctor${doctorTotal === 1 ? '' : 's'}`
-      : 'No matching doctors';
+      ? `${doctorTotal} found` : '';
     if (!doctors.length) {
       empty.hidden = false;
       return;
@@ -287,11 +338,12 @@ function createDoctorCard(doctor) {
     <div class="doctor-result-info">
       <h3>${escapeHtml(doctor.doctor_name || 'Doctor')}</h3>
       <p class="doctor-specialty">${escapeHtml(doctor.specializations || 'General practice')}</p>
-      <p>${escapeHtml(doctor.hospital_name || 'Hospital')} · ${Number(doctor.experience_years || 0)} years experience</p>
+      <p>${escapeHtml(doctor.hospital_name || 'Hospital')}${doctor.city ? `, ${escapeHtml(doctor.city)}` : ''}</p>
+      <p>${Number(doctor.experience_years || 0)} years experience</p>
     </div>
     <div class="doctor-result-action">
-      <span>${doctor.starting_fee == null ? 'Fees vary' : `From ${MediSlotMoney.formatINR(doctor.starting_fee)}`}</span>
-      <a class="btn btn-secondary btn-sm" href="/patient/doctors/${encodeURIComponent(doctor.doctor_id)}">View &amp; book</a>
+      <span>${doctor.starting_fee == null ? 'Fees vary' : `From ${MediSlotMoney.formatINR(doctor.starting_fee, 0)}`}</span>
+      <a class="btn btn-primary btn-sm" href="/patient/doctors/${encodeURIComponent(doctor.doctor_id)}">Book</a>
     </div>`;
   return card;
 }
@@ -359,19 +411,21 @@ async function loadDoctorProfile(doctorId) {
 
 function renderDoctorProfile(doctor) {
   const profile = document.getElementById('doctorProfileContent');
-  const initials = String(doctor.doctor_name || 'D')
-    .split(/\s+/).slice(0, 2).map(name => name[0]).join('').toUpperCase();
+  document.getElementById('doctorProfileSubtitle').textContent =
+    [doctor.specializations, doctor.hospital_name].filter(Boolean).join(' · ') || 'Choose a visit type and an open time.';
   profile.innerHTML = `
     <div class="doctor-profile-heading">
-      <div class="doctor-avatar doctor-avatar-large" aria-hidden="true">${escapeHtml(initials)}</div>
-      <div><h2>${escapeHtml(doctor.doctor_name || 'Doctor')}</h2><p class="doctor-specialty">${escapeHtml(doctor.specializations || 'General practice')}</p></div>
+      <div class="doctor-avatar doctor-avatar-large" aria-hidden="true">${escapeHtml(MediSlotText.initials(doctor.doctor_name))}</div>
+      <div>
+        <h2>${escapeHtml(doctor.doctor_name || 'Doctor')}</h2>
+        <p class="doctor-specialty">${escapeHtml(doctor.specializations || 'General practice')}</p>
+      </div>
     </div>
     <div class="doctor-profile-facts">
-      <div><span>Hospital</span><strong>${escapeHtml(doctor.hospital_name || 'Not listed')}</strong><small>${escapeHtml(doctor.hospital_address || '')}</small></div>
       <div><span>Experience</span><strong>${Number(doctor.experience_years || 0)} years</strong></div>
-      <div><span>Qualifications</span><strong>${escapeHtml(doctor.qualification || 'Not listed')}</strong></div>
+      <div><span>Qualifications</span><strong>${escapeHtml(doctor.qualification || '—')}</strong></div>
+      <div><span>Clinic</span><strong>${escapeHtml(doctor.hospital_name || '—')}</strong><small>${escapeHtml(doctor.hospital_address || '')}</small></div>
     </div>`;
-  document.getElementById('slotTimezone').textContent = doctor.timezone ? `Times shown in ${doctor.timezone}` : '';
 }
 
 async function loadDoctorSlots() {
@@ -484,12 +538,15 @@ function createPatientSlotCard(slot) {
   const name = document.createElement('strong');
   name.textContent = formatSlotTime(slot.start_time, selectedDoctor.timezone);
   const details = document.createElement('span');
-  details.textContent = `${consultation?.name || 'Consultation'} · ${MediSlotMoney.formatINR(consultation?.fee || 0)}`;
-  const free = document.createElement('small');
-  free.textContent = Number(slot.free_seats) > 0
-    ? `${slot.free_seats} ${Number(slot.free_seats) === 1 ? 'seat' : 'seats'} free`
-    : 'Full';
-  select.append(name, details, free);
+  // Only say what differs between cards: the visit type when the doctor offers
+  // several, the seats when a slot takes more than one patient, or "Full".
+  const parts = [];
+  if ((selectedDoctor.consultations || []).length > 1) parts.push(consultation?.name || 'Consultation');
+  if (Number(slot.free_seats) <= 0) parts.push('Full');
+  else if (Number(slot.capacity || 1) > 1) parts.push(`${slot.free_seats} seats left`);
+  details.textContent = parts.join(' · ');
+  select.append(name);
+  if (parts.length) select.append(details);
   select.addEventListener('click', () => {
     selectedSlot = slot;
     document.querySelectorAll('.patient-slot-select').forEach(button => {
@@ -506,9 +563,8 @@ function createPatientSlotCard(slot) {
     waitlistButton.type = 'button';
     waitlistButton.className = 'btn btn-secondary btn-sm';
     waitlistButton.textContent = 'Join waitlist';
-    waitlistButton.disabled = true;
-    waitlistButton.title = 'Waitlist is currently unavailable';
-    waitlistButton.setAttribute('aria-label', 'Join waitlist, currently unavailable');
+    waitlistButton.setAttribute('aria-label', `Join the waitlist for ${formatSlotTime(slot.start_time, selectedDoctor.timezone)}`);
+    waitlistButton.addEventListener('click', () => joinWaitlist(slot, waitlistButton));
     wrapper.appendChild(waitlistButton);
   }
   return wrapper;
@@ -721,7 +777,7 @@ function updateBookingButton() {
   button.disabled = !selectedSlot || Boolean(activeBookingRequestId) || Boolean(differentPendingRequest);
   if (title) {
     title.textContent = selectedSlot
-      ? `${selectedDoctor.doctor_name} · ${formatSlotTime(selectedSlot.start_time, selectedDoctor.timezone)}`
+      ? formatVisitTime(selectedSlot.start_time)
       : 'Choose a time';
   }
   if (text) {
@@ -729,8 +785,8 @@ function updateBookingButton() {
       item.consultation_type_id === selectedSlot.consultation_type_id
     );
     text.textContent = selectedSlot
-      ? `${consultation?.name || 'Consultation'} · ${MediSlotMoney.formatINR(consultation?.fee || 0)}`
-      : 'Select an available slot to continue.';
+      ? `${consultation?.name || 'Consultation'} · ${Number(consultation?.fee || 0) > 0 ? MediSlotMoney.formatINR(consultation.fee, 0) : 'Free'}`
+      : 'Select an open time below.';
   }
 }
 
@@ -775,14 +831,28 @@ async function loadAppointments() {
   }
 }
 
+let appointmentView = 'upcoming';
+
 function initializeAppointmentFilters() {
-  ['appointmentSearch', 'appointmentStatusFilter', 'appointmentDateFrom', 'appointmentDateTo']
-    .forEach(id => document.getElementById(id).addEventListener('input', renderAppointments));
-  document.getElementById('clearAppointmentFilters').addEventListener('click', () => {
-    ['appointmentSearch', 'appointmentStatusFilter', 'appointmentDateFrom', 'appointmentDateTo']
-      .forEach(id => { document.getElementById(id).value = ''; });
-    renderAppointments();
+  document.getElementById('appointmentSearch').addEventListener('input', renderAppointments);
+  document.querySelectorAll('[data-appointment-view]').forEach(button => {
+    button.addEventListener('click', () => {
+      appointmentView = button.dataset.appointmentView;
+      document.querySelectorAll('[data-appointment-view]').forEach(other => {
+        const active = other === button;
+        other.classList.toggle('active', active);
+        other.setAttribute('aria-pressed', String(active));
+      });
+      renderAppointments();
+    });
   });
+}
+
+function appointmentBucket(appointment) {
+  const status = String(appointment.status || '');
+  if (status.startsWith('CANCELLED')) return 'cancelled';
+  const future = new Date(normalizeDateTime(appointment.slot_start_utc)) >= new Date();
+  return status === 'CONFIRMED' && future ? 'upcoming' : 'past';
 }
 
 function initializeRefundDialog() {
@@ -820,90 +890,82 @@ function renderAppointments() {
   const body = document.getElementById('patientAppointmentsBody');
   if (!table || !body) return;
   const query = document.getElementById('appointmentSearch').value.trim().toLowerCase();
-  const status = document.getElementById('appointmentStatusFilter').value;
-  const from = document.getElementById('appointmentDateFrom').value;
-  const to = document.getElementById('appointmentDateTo').value;
-  const filtered = patientAppointments.filter(appointment => {
-    const text = [
-      appointment.doctor_name, appointment.hospital_name, appointment.hospital_city,
-      appointment.consultation_type, appointment.status,
-    ].join(' ').toLowerCase();
-    const date = normalizeDateTime(appointment.slot_start_utc).slice(0, 10);
-    return (!query || text.includes(query))
-      && (!status || appointment.status === status)
-      && (!from || date >= from)
-      && (!to || date <= to);
+  const counts = { upcoming: 0, past: 0, cancelled: 0 };
+  patientAppointments.forEach(appointment => { counts[appointmentBucket(appointment)] += 1; });
+  Object.entries(counts).forEach(([view, count]) => {
+    const label = document.getElementById(`appointmentCount-${view}`);
+    if (label) label.textContent = count ? ` ${count}` : '';
   });
+  const time = item => new Date(normalizeDateTime(item.slot_start_utc)).getTime();
+  const filtered = patientAppointments
+    .filter(appointment => appointmentBucket(appointment) === appointmentView)
+    .filter(appointment => !query || [
+      appointment.doctor_name, appointment.hospital_name, appointment.consultation_type,
+    ].join(' ').toLowerCase().includes(query))
+    .sort((a, b) => (appointmentView === 'upcoming' ? time(a) - time(b) : time(b) - time(a)));
   body.replaceChildren(...filtered.map(createAppointmentRow));
   table.hidden = filtered.length === 0;
   empty.hidden = filtered.length > 0;
+  empty.textContent = query
+    ? 'No appointments match your search.'
+    : { upcoming: 'No upcoming appointments.', past: 'No past visits yet.', cancelled: 'No cancelled appointments.' }[appointmentView];
 }
 
 function createAppointmentRow(appointment) {
   const row = document.createElement('tr');
   row.classList.add('patient-appointment-row');
   row.tabIndex = 0;
-  row.setAttribute('aria-label', `View appointment details for ${appointment.doctor_name || 'doctor'}`);
-  row.addEventListener('click', event => {
+  row.setAttribute('aria-label', `Appointment with ${appointment.doctor_name || 'doctor'}, open details`);
+  const open = event => {
     if (!event.target.closest('button')) showAppointmentDetails(appointment);
-  });
+  };
+  row.addEventListener('click', open);
   row.addEventListener('keydown', event => {
     if ((event.key === 'Enter' || event.key === ' ') && !event.target.closest('button')) {
       event.preventDefault();
       showAppointmentDetails(appointment);
     }
   });
-  const status = String(appointment.status || 'UNKNOWN');
-  const statusClass = status === 'CONFIRMED' ? 'badge-open'
-    : status === 'COMPLETED' ? 'badge-primary' : 'badge-secondary';
-  const cells = [
-    ['Date and time', formatDateTime(appointment.slot_start_utc)],
-    ['Doctor', appointment.doctor_name || 'Doctor'],
-    ['Hospital', [appointment.hospital_name, appointment.hospital_city].filter(Boolean).join(', ') || '—'],
-    ['Consultation', appointment.consultation_type || 'Consultation'],
-  ];
-  cells.forEach(([label, value]) => {
-    const cell = document.createElement('td');
-    cell.dataset.label = label;
-    cell.textContent = value;
-    row.appendChild(cell);
-  });
-  const statusCell = document.createElement('td');
-  statusCell.dataset.label = 'Status';
-  const badge = document.createElement('span');
-  badge.className = `badge ${statusClass}`;
-  badge.textContent = status.replaceAll('_', ' ');
-  statusCell.appendChild(badge);
-  row.appendChild(statusCell);
 
-  const paymentCell = document.createElement('td');
-  paymentCell.dataset.label = 'Fee / payment';
-  paymentCell.textContent = `${MediSlotMoney.formatINR(appointment.fee_amount || 0)} · ${appointment.payment_status || 'NOT RECORDED'} (${String(appointment.payment_method || 'PAY_AT_CLINIC').replaceAll('_', ' ').toLowerCase()})`;
-  row.appendChild(paymentCell);
+  const when = document.createElement('td');
+  when.dataset.label = 'When';
+  when.innerHTML = `<strong>${escapeHtml(formatVisitTime(appointment.slot_start_utc))}</strong>`;
+  const doctor = document.createElement('td');
+  doctor.dataset.label = 'Doctor';
+  doctor.innerHTML = `${escapeHtml(appointment.doctor_name || 'Doctor')}<small>${escapeHtml(appointment.hospital_name || '')}</small>`;
+  const visit = document.createElement('td');
+  visit.dataset.label = 'Visit';
+  visit.textContent = appointment.consultation_type || 'Consultation';
+  const status = document.createElement('td');
+  status.dataset.label = 'Status';
+  status.appendChild(MediSlotStatus.badge('APPOINTMENT', appointment.status));
 
-  const refundCell = document.createElement('td');
-  refundCell.dataset.label = 'Refund';
-  refundCell.textContent = MediSlotMoney.formatINR(appointment.refund_amount || 0);
-  row.appendChild(refundCell);
-
-  const actionsCell = document.createElement('td');
-  actionsCell.dataset.label = 'Actions';
-  if (status === 'CONFIRMED') {
-    const cancelButton = document.createElement('button');
-    cancelButton.type = 'button';
-    cancelButton.className = 'btn btn-danger btn-sm patient-cancel-appointment';
-    cancelButton.textContent = 'Cancel';
-    cancelButton.addEventListener('click', () => cancelAppointment(appointment));
-    actionsCell.appendChild(cancelButton);
+  const actions = document.createElement('td');
+  actions.dataset.label = 'Actions';
+  if (appointment.status === 'CONFIRMED') {
+    if (canReschedule(appointment)) {
+      const reschedule = document.createElement('button');
+      reschedule.type = 'button';
+      reschedule.className = 'btn btn-secondary btn-sm';
+      reschedule.textContent = 'Reschedule';
+      reschedule.addEventListener('click', () => openRescheduleDialog(appointment));
+      actions.appendChild(reschedule);
+    }
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'btn btn-outline-danger btn-sm patient-cancel-appointment';
+    cancel.textContent = 'Cancel';
+    cancel.addEventListener('click', () => cancelAppointment(appointment));
+    actions.appendChild(cancel);
   } else {
-    const detailsButton = document.createElement('button');
-    detailsButton.type = 'button';
-    detailsButton.className = 'btn btn-secondary btn-sm';
-    detailsButton.textContent = 'Details';
-    detailsButton.addEventListener('click', () => showAppointmentDetails(appointment));
-    actionsCell.appendChild(detailsButton);
+    const details = document.createElement('button');
+    details.type = 'button';
+    details.className = 'btn btn-secondary btn-sm';
+    details.textContent = 'Details';
+    details.addEventListener('click', () => showAppointmentDetails(appointment));
+    actions.appendChild(details);
   }
-  row.appendChild(actionsCell);
+  row.append(when, doctor, visit, status, actions);
   return row;
 }
 
@@ -913,10 +975,11 @@ async function cancelAppointment(appointment) {
       `/api/patient/appointments/${encodeURIComponent(appointment.id)}/refund-preview`,
     );
     pendingRefundAppointment = appointment;
-    document.getElementById('refundAppointmentTime').textContent = formatDateTime(appointment.slot_start_utc);
+    document.getElementById('refundAppointmentTime').textContent = formatVisitTime(appointment.slot_start_utc);
     document.getElementById('refundAmount').textContent = MediSlotMoney.formatINR(quote.refund_amount || 0);
+    const tier = String(quote.refund_tier || '').replaceAll('_', ' ');
     document.getElementById('refundTier').textContent =
-      `${String(quote.refund_tier || 'standard').replaceAll('_', ' ')} · ${quote.refund_percent ?? 0}%`;
+      `${quote.refund_percent ?? 0}% back${tier ? ` (${tier.charAt(0).toUpperCase()}${tier.slice(1)} before)` : ''}`;
     document.getElementById('refundDialogError').hidden = true;
     document.getElementById('refundPreviewDialog').showModal();
   } catch (error) {
@@ -926,36 +989,38 @@ async function cancelAppointment(appointment) {
 
 function createAppointmentItem(appointment) {
   const item = document.createElement('article');
-  item.className = 'patient-appointment-item patient-appointment-clickable';
-  const detailsButton = document.createElement('button');
-  detailsButton.type = 'button';
-  detailsButton.className = 'patient-appointment-open';
-  detailsButton.setAttribute('aria-label', `View appointment with ${appointment.doctor_name || 'doctor'}`);
-  detailsButton.innerHTML = `
-    <span class="patient-appointment-date">${escapeHtml(formatDateTime(appointment.slot_start_utc))}</span>
+  item.className = 'patient-appointment-item';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'patient-appointment-open';
+  button.setAttribute('aria-label', `Appointment with ${appointment.doctor_name || 'doctor'}, open details`);
+  button.innerHTML = `
+    <span class="patient-appointment-date">${escapeHtml(formatVisitTime(appointment.slot_start_utc))}</span>
     <span class="patient-appointment-details">
       <strong>${escapeHtml(appointment.doctor_name || 'Doctor')}</strong>
-      <span>${escapeHtml(appointment.consultation_type || 'Consultation')} · ${escapeHtml(appointment.hospital_name || 'Hospital')}</span>
+      <span>${escapeHtml(appointment.consultation_type || 'Consultation')} · ${escapeHtml(appointment.hospital_name || '')}</span>
     </span>
-    <span class="badge ${appointment.status === 'CONFIRMED' ? 'badge-open' : 'badge-secondary'}">${escapeHtml(String(appointment.status || 'UNKNOWN').replaceAll('_', ' '))}</span>`;
-  detailsButton.addEventListener('click', () => showAppointmentDetails(appointment));
-  item.appendChild(detailsButton);
+    ${MediSlotStatus.badgeHtml('APPOINTMENT', appointment.status)}`;
+  button.addEventListener('click', () => showAppointmentDetails(appointment));
+  item.appendChild(button);
   return item;
 }
 
 function showAppointmentDetails(appointment) {
   const body = document.getElementById('appointmentDetailsBody');
   if (!body) return;
+  const fee = Number(appointment.fee_amount || 0);
   const details = [
+    ['When', formatVisitTime(appointment.slot_start_utc)],
     ['Doctor', appointment.doctor_name || 'Doctor'],
-    ['Date and time', formatDateTime(appointment.slot_start_utc)],
-    ['Hospital', [appointment.hospital_name, appointment.hospital_city].filter(Boolean).join(', ') || '—'],
-    ['Consultation', appointment.consultation_type || 'Consultation'],
-    ['Status', String(appointment.status || 'UNKNOWN').replaceAll('_', ' ')],
-    ['Fee', MediSlotMoney.formatINR(appointment.fee_amount || 0)],
-    ['Payment', `${appointment.payment_status || 'Not recorded'} · ${String(appointment.payment_method || 'PAY_AT_CLINIC').replaceAll('_', ' ').toLowerCase()}`],
-    ['Refunds recorded', MediSlotMoney.formatINR(appointment.refund_amount || 0)],
+    ['Where', [appointment.hospital_name, appointment.hospital_city].filter(Boolean).join(', ') || '—'],
+    ['Visit', appointment.consultation_type || 'Consultation'],
+    ['Status', MediSlotStatus.label('APPOINTMENT', appointment.status)],
+    ['Fee', fee > 0 ? `${MediSlotMoney.formatINR(fee)} · ${MediSlotStatus.label('PAYMENT', appointment.payment_status || 'INITIATED')}` : 'Free'],
   ];
+  if (Number(appointment.refund_amount || 0) > 0) {
+    details.push(['Refund', MediSlotMoney.formatINR(appointment.refund_amount)]);
+  }
   body.replaceChildren(...details.map(([label, value]) => {
     const row = document.createElement('div');
     row.className = 'patient-detail-row';
@@ -970,12 +1035,9 @@ function showAppointmentDetails(appointment) {
 }
 
 function initializePatientPayments() {
-  const filters = ['paymentSearch', 'paymentStatusFilter', 'paymentDateFrom', 'paymentDateTo'];
-  filters.forEach(id => document.getElementById(id).addEventListener('input', renderPatientPayments));
-  document.getElementById('clearPaymentFilters').addEventListener('click', () => {
-    filters.forEach(id => { document.getElementById(id).value = ''; });
-    renderPatientPayments();
-  });
+  ['paymentSearch', 'paymentStatusFilter'].forEach(id =>
+    document.getElementById(id).addEventListener('input', renderPatientPayments)
+  );
   document.getElementById('refreshPatientPayments').addEventListener('click', loadPatientPayments);
   const dialog = document.getElementById('patientPaymentDetailsDialog');
   document.querySelectorAll('[data-close-payment-dialog]').forEach(button =>
@@ -1013,83 +1075,73 @@ async function loadPatientPayments() {
 function renderPatientPayments() {
   const body = document.getElementById('patientPaymentsBody');
   if (!body) return;
+  const sum = list => list.reduce((total, item) => total + Number(item || 0), 0);
+  const live = patientPaymentAppointments.filter(item => !String(item.status || '').startsWith('CANCELLED'));
+  document.getElementById('paymentTotalDue').textContent = MediSlotMoney.formatINR(
+    sum(live.filter(item => (item.payment_status || 'INITIATED') === 'INITIATED').map(item => item.fee_amount)), 0);
+  document.getElementById('paymentTotalPaid').textContent = MediSlotMoney.formatINR(
+    sum(patientPaymentAppointments.filter(item => item.payment_status === 'SUCCESS').map(item => item.fee_amount)), 0);
+  document.getElementById('paymentTotalRefunded').textContent = MediSlotMoney.formatINR(
+    sum(patientPaymentAppointments.map(item => item.refund_amount)), 0);
+
   const query = document.getElementById('paymentSearch').value.trim().toLowerCase();
   const status = document.getElementById('paymentStatusFilter').value;
-  const from = document.getElementById('paymentDateFrom').value;
-  const to = document.getElementById('paymentDateTo').value;
   const filtered = patientPaymentAppointments.filter(appointment => {
     const paymentStatus = String(appointment.payment_status || 'INITIATED').toUpperCase();
-    const searchable = [
-      appointment.id, appointment.doctor_name, appointment.consultation_type,
-      appointment.payment_method, paymentStatus,
-    ].join(' ').toLowerCase();
-    const date = normalizeDateTime(appointment.slot_start_utc).slice(0, 10);
-    return (!query || searchable.includes(query))
-      && (!status || paymentStatus === status)
-      && (!from || date >= from)
-      && (!to || date <= to);
-  });
+    const searchable = [appointment.doctor_name, appointment.consultation_type].join(' ').toLowerCase();
+    return (!query || searchable.includes(query)) && (!status || paymentStatus === status);
+  }).sort((a, b) => new Date(normalizeDateTime(b.slot_start_utc)) - new Date(normalizeDateTime(a.slot_start_utc)));
+
   body.replaceChildren(...filtered.map(appointment => {
     const row = document.createElement('tr');
-    const values = [
-      formatDateTime(appointment.slot_start_utc),
-      appointment.doctor_name || 'Doctor',
-      appointment.consultation_type || 'Consultation',
-      MediSlotMoney.formatINR(appointment.fee_amount || 0),
-      String(appointment.payment_status || 'INITIATED').replaceAll('_', ' '),
-      String(appointment.payment_method || 'PAY_AT_CLINIC').replaceAll('_', ' '),
-      MediSlotMoney.formatINR(appointment.refund_amount || 0),
-    ];
-    values.forEach((value, index) => {
-      const cell = document.createElement('td');
-      cell.dataset.label = ['Appointment', 'Doctor', 'Consultation', 'Amount', 'Status', 'Method', 'Refunded'][index];
-      if (index === values.length - 1) {
-        const details = document.createElement('button');
-        details.type = 'button';
-        details.className = 'btn btn-secondary btn-sm';
-        details.textContent = 'Details';
-        details.addEventListener('click', () => showPaymentDetails(appointment));
-        cell.appendChild(details);
-      } else {
-        cell.textContent = value;
-      }
-      row.appendChild(cell);
-    });
-    row.classList.add('patient-payment-row');
+    row.className = 'patient-payment-row';
     row.tabIndex = 0;
-    row.setAttribute('aria-label', `View payment details for appointment ${appointment.id || ''}`);
-    row.addEventListener('click', event => {
-      if (!event.target.closest('button')) showPaymentDetails(appointment);
-    });
+    const cell = (label, content, className) => {
+      const td = document.createElement('td');
+      td.dataset.label = label;
+      if (className) td.className = className;
+      if (content instanceof Node) td.appendChild(content); else td.textContent = content;
+      row.appendChild(td);
+    };
+    cell('Visit date', formatVisitTime(appointment.slot_start_utc));
+    cell('Doctor', appointment.doctor_name || 'Doctor');
+    cell('Visit', appointment.consultation_type || 'Consultation');
+    cell('Amount', MediSlotMoney.formatINR(appointment.fee_amount || 0), 'num');
+    cell('Status', String(appointment.status || '').startsWith('CANCELLED')
+      ? MediSlotStatus.badge('APPOINTMENT', appointment.status)
+      : MediSlotStatus.badge('PAYMENT', appointment.payment_status || 'INITIATED'));
+    const details = document.createElement('button');
+    details.type = 'button';
+    details.className = 'btn btn-secondary btn-sm';
+    details.textContent = 'Details';
+    cell('', details);
+    row.addEventListener('click', () => showPaymentDetails(appointment));
     row.addEventListener('keydown', event => {
-      if ((event.key === 'Enter' || event.key === ' ') && !event.target.closest('button')) {
+      if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
         showPaymentDetails(appointment);
       }
     });
     return row;
   }));
-  const table = document.getElementById('patientPaymentsContainer');
-  const empty = document.getElementById('patientPaymentsEmpty');
-  table.hidden = filtered.length === 0;
-  empty.hidden = filtered.length > 0;
+  document.getElementById('patientPaymentsContainer').hidden = filtered.length === 0;
+  document.getElementById('patientPaymentsEmpty').hidden = filtered.length > 0;
 }
 
 function showPaymentDetails(appointment) {
   const body = document.getElementById('patientPaymentDetailsBody');
   if (!body) return;
   const details = [
-    ['Appointment date', formatDateTime(appointment.slot_start_utc)],
-    ['Appointment ID', appointment.id || '—'],
+    ['Visit', `${appointment.consultation_type || 'Consultation'} · ${formatVisitTime(appointment.slot_start_utc)}`],
     ['Doctor', appointment.doctor_name || 'Doctor'],
-    ['Hospital', [appointment.hospital_name, appointment.hospital_city].filter(Boolean).join(', ') || '—'],
-    ['Consultation', appointment.consultation_type || 'Consultation'],
-    ['Appointment status', String(appointment.status || 'UNKNOWN').replaceAll('_', ' ')],
+    ['Where', [appointment.hospital_name, appointment.hospital_city].filter(Boolean).join(', ') || '—'],
     ['Amount', MediSlotMoney.formatINR(appointment.fee_amount || 0)],
-    ['Payment status', String(appointment.payment_status || 'INITIATED').replaceAll('_', ' ')],
-    ['Payment method', String(appointment.payment_method || 'PAY_AT_CLINIC').replaceAll('_', ' ')],
-    ['Refund recorded', MediSlotMoney.formatINR(appointment.refund_amount || 0)],
+    ['Status', MediSlotStatus.label('PAYMENT', appointment.payment_status || 'INITIATED')],
+    ['Paid by', 'At the clinic'],
   ];
+  if (Number(appointment.refund_amount || 0) > 0) {
+    details.push(['Refund', MediSlotMoney.formatINR(appointment.refund_amount)]);
+  }
   body.replaceChildren(...details.map(([label, value]) => {
     const row = document.createElement('div');
     row.className = 'patient-detail-row';
@@ -1124,6 +1176,25 @@ function setPatientName(name) {
   const label = name || 'Patient';
   const sidebarName = document.getElementById('sidebarPatientName');
   if (sidebarName) sidebarName.textContent = label;
+  const initials = document.getElementById('sidebarPatientInitials');
+  if (initials) initials.textContent = MediSlotText.initials(label);
+}
+
+/* Live seat offers expire in minutes, so every page shows the count. */
+async function refreshOfferBadge() {
+  const badge = document.getElementById('navOfferBadge');
+  if (!badge) return [];
+  try {
+    const data = await fetchJson('/api/patient/waitlists');
+    const live = (data.offers || []).filter(offer =>
+      offer.status === 'OPEN' && Number(offer.expires_at) * 1000 > Date.now()
+    );
+    badge.textContent = String(live.length);
+    badge.hidden = live.length === 0;
+    return live;
+  } catch (error) {
+    return [];
+  }
 }
 
 function showNotice(message, type) {
@@ -1160,4 +1231,278 @@ function escapeHtml(value) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#039;');
+}
+/* ============================================================
+   WAITLISTS
+   ============================================================ */
+
+async function joinWaitlist(slot, button) {
+  button.disabled = true;
+  try {
+    const result = await fetchJson('/api/patient/waitlists', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slot_id: slot.slot_id }),
+    });
+    button.textContent = 'On waitlist';
+    showNotice(
+      `${result.message || 'You joined the waitlist.'} We will email you if a seat opens, and you can accept it on the Waitlist page.`,
+      'success',
+    );
+  } catch (error) {
+    button.disabled = false;
+    showNotice(error.message || 'Could not join the waitlist.', error.status === 409 ? 'warning' : 'danger');
+  }
+}
+
+function initializeWaitlists() {
+  document.getElementById('refreshWaitlists')?.addEventListener('click', loadWaitlists);
+  loadWaitlists();
+  // Offers are short-lived; keep the countdowns honest.
+  window.setInterval(updateOfferCountdowns, 1000);
+}
+
+async function loadWaitlists() {
+  const loading = document.getElementById('waitlistsLoading');
+  const error = document.getElementById('waitlistsError');
+  loading.hidden = false;
+  error.hidden = true;
+  try {
+    const data = await fetchJson('/api/patient/waitlists');
+    renderOffers(data.offers || []);
+    renderWaitlistEntries(data.waitlists || []);
+  } catch (err) {
+    error.textContent = err.message || 'Could not load your waitlists.';
+    error.hidden = false;
+  } finally {
+    loading.hidden = true;
+  }
+}
+
+function renderOffers(offers) {
+  const list = document.getElementById('offersList');
+  const open = offers.filter(offer => offer.status === 'OPEN' && Number(offer.expires_at) * 1000 > Date.now());
+  document.getElementById('offersSection').hidden = open.length === 0;
+  list.replaceChildren(...open.map(offer => {
+    const card = document.createElement('article');
+    card.className = 'patient-offer-card';
+    card.innerHTML = `
+      <div>
+        <strong>${escapeHtml(formatVisitTime(offer.slot_start))}</strong>
+        <span class="patient-offer-countdown" data-expires-at="${Number(offer.expires_at)}"></span>
+      </div>`;
+    const accept = document.createElement('button');
+    accept.type = 'button';
+    accept.className = 'btn btn-primary';
+    accept.textContent = 'Accept';
+    accept.addEventListener('click', () => acceptOffer(offer, accept));
+    card.appendChild(accept);
+    return card;
+  }));
+  updateOfferCountdowns();
+}
+
+function updateOfferCountdowns() {
+  document.querySelectorAll('.patient-offer-countdown').forEach(label => {
+    const seconds = Math.floor(Number(label.dataset.expiresAt) - Date.now() / 1000);
+    if (seconds <= 0) {
+      label.textContent = 'Expired';
+      label.closest('.patient-offer-card')?.querySelector('button')?.setAttribute('disabled', '');
+      return;
+    }
+    const minutes = Math.floor(seconds / 60);
+    label.textContent = `Expires in ${minutes}:${String(seconds % 60).padStart(2, '0')}`;
+  });
+}
+
+async function acceptOffer(offer, button) {
+  button.disabled = true;
+  try {
+    await fetchJson(`/api/patient/waitlist-offers/${encodeURIComponent(offer.offer_id)}/accept`, { method: 'POST' });
+    showNotice('Your appointment is confirmed. You can see it under Appointments.', 'success');
+    loadWaitlists();
+  } catch (error) {
+    button.disabled = false;
+    showNotice(error.message || 'Could not accept this offer.', 'danger');
+    if (error.status === 409 || error.status === 404) loadWaitlists();
+  }
+}
+
+function renderWaitlistEntries(entries) {
+  const body = document.getElementById('waitlistsBody');
+  document.getElementById('waitlistsEmpty').hidden = entries.length > 0;
+  document.getElementById('waitlistsTable').hidden = entries.length === 0;
+  document.getElementById('waitlistCount').textContent = entries.length ? `${entries.length} of 5` : '';
+  body.replaceChildren(...entries.map(entry => {
+    const row = document.createElement('tr');
+    const when = document.createElement('td');
+    when.dataset.label = 'Slot';
+    when.textContent = formatVisitTime(entry.slot_start);
+    const joined = document.createElement('td');
+    joined.dataset.label = 'Joined';
+    joined.textContent = formatVisitTime(entry.joined_at);
+    const actions = document.createElement('td');
+    actions.dataset.label = 'Actions';
+    const leave = document.createElement('button');
+    leave.type = 'button';
+    leave.className = 'btn btn-secondary btn-sm';
+    leave.textContent = 'Leave';
+    leave.addEventListener('click', async () => {
+      leave.disabled = true;
+      try {
+        await fetchJson('/api/patient/waitlists', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ slot_id: entry.slot_ref }),
+        });
+        loadWaitlists();
+      } catch (error) {
+        leave.disabled = false;
+        showNotice(error.message || 'Could not leave the waitlist.', 'danger');
+      }
+    });
+    actions.appendChild(leave);
+    row.append(when, joined, actions);
+    return row;
+  }));
+}
+
+/* ============================================================
+   RESCHEDULE
+   ============================================================ */
+
+let rescheduleAppointment = null;
+let rescheduleSlot = null;
+
+function canReschedule(appointment) {
+  const start = new Date(normalizeDateTime(appointment.slot_start_utc)).getTime();
+  return appointment.status === 'CONFIRMED'
+    && Number(appointment.reschedule_count || 0) < MAX_RESCHEDULES
+    && start - Date.now() > RESCHEDULE_CUTOFF_HOURS * 3600 * 1000
+    && Boolean(appointment.doctor_id);
+}
+
+function openRescheduleDialog(appointment) {
+  const dialog = document.getElementById('rescheduleDialog');
+  if (!dialog) return;
+  rescheduleAppointment = appointment;
+  rescheduleSlot = null;
+  document.getElementById('rescheduleCurrent').textContent =
+    `${appointment.doctor_name || 'Doctor'} · ${formatVisitTime(appointment.slot_start_utc)}`;
+  document.getElementById('rescheduleRemaining').textContent =
+    `${MAX_RESCHEDULES - Number(appointment.reschedule_count || 0)} of ${MAX_RESCHEDULES} reschedules left`;
+  document.getElementById('rescheduleError').hidden = true;
+  document.getElementById('confirmReschedule').disabled = true;
+  dialog.showModal();
+  loadRescheduleSlots();
+}
+
+async function loadRescheduleSlots() {
+  const list = document.getElementById('rescheduleSlots');
+  list.innerHTML = '<div class="patient-loading"><span class="spinner"></span><span>Finding open times...</span></div>';
+  const today = toDateInputValue(new Date());
+  const params = new URLSearchParams({
+    doctor_id: rescheduleAppointment.doctor_id,
+    from: today,
+    to: addCalendarDays(today, 27),
+  });
+  try {
+    const data = await fetchJson(`/api/slots?${params}`);
+    const current = new Date(normalizeDateTime(rescheduleAppointment.slot_start_utc)).getTime();
+    const slots = (data.slots || []).filter(slot => {
+      const start = new Date(normalizeDateTime(slot.start_time)).getTime();
+      return Number(slot.free_seats) > 0 && start !== current && start > Date.now() + 3600 * 1000;
+    }).slice(0, 40);
+    if (!slots.length) {
+      list.innerHTML = '<div class="patient-empty">No other open times in the next four weeks.</div>';
+      return;
+    }
+    list.replaceChildren(...slots.map(slot => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'patient-slot-select';
+      button.setAttribute('aria-pressed', 'false');
+      button.innerHTML = `<strong>${escapeHtml(formatVisitTime(slot.start_time))}</strong>
+        <small>${Number(slot.free_seats)} ${Number(slot.free_seats) === 1 ? 'seat' : 'seats'} free</small>`;
+      button.addEventListener('click', () => {
+        rescheduleSlot = slot;
+        list.querySelectorAll('.patient-slot-select').forEach(other => {
+          other.classList.toggle('selected', other === button);
+          other.setAttribute('aria-pressed', String(other === button));
+        });
+        document.getElementById('confirmReschedule').disabled = false;
+      });
+      return button;
+    }));
+  } catch (error) {
+    list.innerHTML = '';
+    const message = document.getElementById('rescheduleError');
+    message.textContent = error.message || 'Could not load open times.';
+    message.hidden = false;
+  }
+}
+
+async function confirmReschedule() {
+  if (!rescheduleAppointment || !rescheduleSlot) return;
+  const button = document.getElementById('confirmReschedule');
+  const message = document.getElementById('rescheduleError');
+  button.disabled = true;
+  button.textContent = 'Moving your appointment...';
+  message.hidden = true;
+  try {
+    const started = await fetchJson(
+      `/api/patient/appointments/${encodeURIComponent(rescheduleAppointment.id)}/reschedule`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          consultation_type_id: rescheduleSlot.consultation_type_id,
+          appointment_datetime: rescheduleSlot.start_time,
+        }),
+      },
+    );
+    const result = await waitForReschedule(started.reschedule_id);
+    document.getElementById('rescheduleDialog').close();
+    if (result.status === 'SUCCEEDED') {
+      showNotice(`Rescheduled to ${formatVisitTime(rescheduleSlot.start_time)}.`, 'success');
+    } else {
+      showNotice(result.message || 'That time could not be confirmed. Your original appointment is unchanged.', 'warning');
+    }
+    loadAppointments();
+  } catch (error) {
+    message.textContent = error.message || 'Could not reschedule this appointment.';
+    message.hidden = false;
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Confirm new time';
+  }
+}
+
+async function waitForReschedule(rescheduleId) {
+  for (let attempt = 0; attempt < 45; attempt += 1) {
+    const status = await fetchJson(`/api/patient/reschedules/${encodeURIComponent(rescheduleId)}`);
+    if (status.status !== 'PENDING') return status;
+    await new Promise(resolve => window.setTimeout(resolve, 2000));
+  }
+  return { status: 'PENDING', message: 'This is taking longer than usual. Refresh in a minute to see the result.' };
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const dialog = document.getElementById('rescheduleDialog');
+  if (!dialog) return;
+  document.getElementById('confirmReschedule').addEventListener('click', confirmReschedule);
+  dialog.querySelectorAll('[data-close-reschedule]').forEach(button =>
+    button.addEventListener('click', () => dialog.close())
+  );
+});
+
+/* ============================================================
+   NOTIFICATIONS
+   ============================================================ */
+
+function initializeNotifications() {
+  document.getElementById('refreshNotifications')?.addEventListener('click', () =>
+    MediSlotNotifications.load('/api/patient/notifications')
+  );
+  MediSlotNotifications.load('/api/patient/notifications');
 }

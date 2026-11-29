@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Consultation Types | MediSlot{% endblock %}
+{% block title %}Consultation types | MediSlot{% endblock %}
 
 {% block content %}
 <div class="app-wrapper">
@@ -9,157 +9,86 @@
   <main class="main-content">
     <div class="page-header">
       <div>
-        <h1 class="page-title">Consultation Types</h1>
-        <p class="page-subtitle">Choose a fixed consultation format and set your fee and patient capacity</p>
+        <h1 class="page-title">Consultation types</h1>
+        <p class="page-subtitle">What patients can book, with your fee and seats per slot.</p>
       </div>
-      <div>
-        <button type="button" class="btn btn-primary" onclick="openAddModal()">
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" />
-          </svg>
-          Add Consultation Type
-        </button>
-      </div>
+      <button type="button" class="btn btn-primary" id="addTypeButton">Add type</button>
     </div>
 
-    <!-- Alert Banner -->
-    <div id="typesAlert" style="display: none; margin-bottom: 1.5rem;">
-      <div id="typesAlertContent" class="alert">
-        <span id="typesAlertText"></span>
-        <button type="button" class="alert-close" onclick="document.getElementById('typesAlert').style.display='none'">&times;</button>
-      </div>
-    </div>
+    <div id="typesAlert" class="page-alert" hidden></div>
 
-    <!-- Types Table Card -->
-    <div class="card">
-      <div id="typesLoading" class="loading-container">
-        <div class="spinner spinner-lg"></div>
-        <p>Loading consultation types...</p>
-      </div>
-
-      <div id="typesTableContainer" class="table-container" style="display: none;">
-        <table class="table">
-          <thead>
-            <tr>
-              <th>Kind</th>
-              <th>Duration</th>
-              <th>Fee Amount</th>
-              <th>Capacity</th>
-              <th>Status</th>
-              <th style="text-align: right;">Actions</th>
-            </tr>
-          </thead>
-          <tbody id="typesTableBody">
-            <!-- Populated via JS -->
-          </tbody>
-        </table>
-      </div>
-
-      <div id="typesEmptyState" class="empty-state" style="display: none;">
-        <svg class="empty-icon" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z" />
-        </svg>
-        <div class="empty-title">No Consultation Types Defined</div>
-        <p class="empty-desc">Create your first consultation type to start accepting scheduled patient bookings.</p>
-        <button type="button" class="btn btn-teal btn-sm" style="margin-top: 1rem;" onclick="openAddModal()">
-          + Add First Type
-        </button>
-      </div>
+    <div id="typesLoading" class="loading-container"><div class="spinner spinner-lg"></div></div>
+    <div id="typesGrid" class="type-grid" hidden></div>
+    <div id="typesEmptyState" class="empty-state" hidden>
+      <div class="empty-title">No consultation types yet</div>
+      <p class="empty-desc">Add one so patients can book you.</p>
+      <button type="button" class="btn btn-primary" data-open-add>Add type</button>
     </div>
   </main>
 </div>
 
-<!-- Add Modal -->
-<div id="addModal" class="modal-backdrop">
+<div id="addModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="addModalTitle">
   <div class="modal-dialog">
     <div class="modal-header">
-      <h3 class="modal-title">New Consultation Type</h3>
-      <button type="button" class="modal-close" onclick="closeModal('addModal')">&times;</button>
+      <h3 class="modal-title" id="addModalTitle">New consultation type</h3>
+      <button type="button" class="modal-close" data-close-modal="addModal" aria-label="Close">&times;</button>
     </div>
-    <form id="addTypeForm" onsubmit="handleAddTypeSubmit(event)">
+    <form id="addTypeForm">
       <div class="modal-body">
         <div class="form-group">
-          <label for="addKind">Consultation Kind <span style="color: var(--danger)">*</span></label>
-          <select id="addKind" class="form-control" required onchange="handleKindChange(this, 'addCapacity')">
-            <option value="STANDARD" selected>STANDARD (General Consultation)</option>
-            <option value="QUICK">QUICK (Follow-up / Brief)</option>
-            <option value="DETAILED">DETAILED (Comprehensive / Specialist)</option>
-            <option value="HEALTH_CAMP">HEALTH_CAMP (Group / Mass Screening)</option>
+          <label for="addKind">Type</label>
+          <select id="addKind" class="form-control" required>
+            <option value="STANDARD" selected>Standard — general consultation</option>
+            <option value="QUICK">Quick — follow-up or brief visit</option>
+            <option value="DETAILED">Detailed — comprehensive or specialist</option>
+            <option value="HEALTH_CAMP">Health camp — group screening</option>
           </select>
         </div>
-
-        <div class="form-group">
-          <label for="addFee">Fee Amount (₹) <span style="color: var(--danger)">*</span></label>
-            <input
-              type="number"
-              id="addFee"
-              class="form-control"
-              value="500.00"
-              min="0"
-              step="10"
-              required
-            >
-        </div>
-
-        <div class="form-group">
-          <label for="addCapacity">Patient Capacity <span style="color: var(--danger)">*</span></label>
-          <input
-            type="number"
-            id="addCapacity"
-            class="form-control"
-            value="1"
-            min="1"
-            max="1"
-            required
-          >
-          <div id="addCapacityHint" class="form-hint">Capacity is fixed at 1 for individual consultation types.</div>
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="addFee">Fee (₹)</label>
+            <input type="number" id="addFee" class="form-control" value="500" min="0" step="10" required>
+            <div class="form-hint">Use 0 for a free visit.</div>
+          </div>
+          <div class="form-group">
+            <label for="addCapacity">Seats per slot</label>
+            <input type="number" id="addCapacity" class="form-control" value="1" min="1" max="1" required>
+            <div id="addCapacityHint" class="form-hint">One patient per slot.</div>
+          </div>
         </div>
       </div>
       <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" onclick="closeModal('addModal')">Cancel</button>
-        <button type="submit" id="addSubmitBtn" class="btn btn-primary">Create Type</button>
+        <button type="button" class="btn btn-secondary" data-close-modal="addModal">Cancel</button>
+        <button type="submit" id="addSubmitBtn" class="btn btn-primary">Add type</button>
       </div>
     </form>
   </div>
 </div>
 
-<!-- Edit Modal -->
-<div id="editModal" class="modal-backdrop">
+<div id="editModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="editModalTitle">
   <div class="modal-dialog">
     <div class="modal-header">
-      <h3 class="modal-title">Edit Consultation Type</h3>
-      <button type="button" class="modal-close" onclick="closeModal('editModal')">&times;</button>
+      <h3 class="modal-title" id="editModalTitle">Edit consultation type</h3>
+      <button type="button" class="modal-close" data-close-modal="editModal" aria-label="Close">&times;</button>
     </div>
-    <form id="editTypeForm" onsubmit="handleEditTypeSubmit(event)">
+    <form id="editTypeForm">
       <input type="hidden" id="editTypeId">
       <div class="modal-body">
-        <div class="form-group">
-          <label for="editFee">Fee Amount (₹) <span style="color: var(--danger)">*</span></label>
-            <input
-              type="number"
-              id="editFee"
-              class="form-control"
-              min="0"
-              step="10"
-              required
-            >
+        <div class="form-grid-2">
+          <div class="form-group">
+            <label for="editFee">Fee (₹)</label>
+            <input type="number" id="editFee" class="form-control" min="0" step="10" required>
+          </div>
+          <div class="form-group">
+            <label for="editCapacity">Seats per slot</label>
+            <input type="number" id="editCapacity" class="form-control" min="1" max="10" required>
+          </div>
         </div>
-
-        <div class="form-group">
-          <label for="editCapacity">Patient Capacity</label>
-          <input
-            type="number"
-            id="editCapacity"
-            class="form-control"
-            min="1"
-            max="10"
-            required
-          >
-        </div>
+        <p class="hint">Changes apply to slots that have no bookings yet.</p>
       </div>
       <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" onclick="closeModal('editModal')">Cancel</button>
-        <button type="submit" id="editSubmitBtn" class="btn btn-primary">Save Changes</button>
+        <button type="button" class="btn btn-secondary" data-close-modal="editModal">Cancel</button>
+        <button type="submit" id="editSubmitBtn" class="btn btn-primary">Save</button>
       </div>
     </form>
   </div>
@@ -168,224 +97,164 @@
 
 {% block scripts %}
 <script>
+  const esc = MediSlotText.escape;
   let consultationTypesList = [];
 
   document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('addTypeButton').addEventListener('click', openAddModal);
+    document.querySelectorAll('[data-open-add]').forEach(button => button.addEventListener('click', openAddModal));
+    document.querySelectorAll('[data-close-modal]').forEach(button =>
+      button.addEventListener('click', () => closeModal(button.dataset.closeModal)));
+    document.querySelectorAll('.modal-backdrop').forEach(modal => modal.addEventListener('click', event => {
+      if (event.target === modal) closeModal(modal.id);
+    }));
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape') document.querySelectorAll('.modal-backdrop.show').forEach(modal => closeModal(modal.id));
+    });
+    document.getElementById('addKind').addEventListener('change', applyKindLimits);
+    document.getElementById('addTypeForm').addEventListener('submit', handleAddTypeSubmit);
+    document.getElementById('editTypeForm').addEventListener('submit', handleEditTypeSubmit);
     loadConsultationTypes();
   });
 
-  function showAlert(msg, type = 'success') {
-    const banner = document.getElementById('typesAlert');
-    const content = document.getElementById('typesAlertContent');
-    const text = document.getElementById('typesAlertText');
-
-    content.className = `alert alert-${type}`;
-    text.textContent = msg;
-    banner.style.display = 'block';
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+  function showAlert(message, type = 'success') {
+    MediSlotPageAlert.show('typesAlert', message, type);
   }
 
-  function handleKindChange(selectElem, capacityInputId) {
-    const input = document.getElementById(capacityInputId);
-    const hint = document.getElementById('addCapacityHint');
-    if (selectElem.value === 'HEALTH_CAMP') {
-      input.min = 2;
-      input.max = 10;
-      input.value = 5;
-      if (hint) hint.textContent = 'Health Camps accommodate between 2 and 10 patients per slot.';
-    } else {
-      input.min = 1;
-      input.max = 1;
-      input.value = 1;
-      if (hint) hint.textContent = 'Capacity is fixed at 1 for individual consultations.';
-    }
+  function applyKindLimits() {
+    const camp = document.getElementById('addKind').value === 'HEALTH_CAMP';
+    const input = document.getElementById('addCapacity');
+    input.min = camp ? 2 : 1;
+    input.max = camp ? 10 : 1;
+    input.value = camp ? 5 : 1;
+    document.getElementById('addCapacityHint').textContent = camp ? 'Between 2 and 10 patients.' : 'One patient per slot.';
   }
 
   function openAddModal() {
     document.getElementById('addTypeForm').reset();
-    handleKindChange(document.getElementById('addKind'), 'addCapacity');
+    applyKindLimits();
     document.getElementById('addModal').classList.add('show');
+    document.getElementById('addKind').focus();
   }
 
   function openEditModal(id) {
-    const item = consultationTypesList.find(t => String(t.id) === String(id));
+    const item = consultationTypesList.find(type => String(type.id) === String(id));
     if (!item) return;
-
     document.getElementById('editTypeId').value = item.id;
-    document.getElementById('editFee').value = MediSlotMoney.round(item.fee_amount || 0);
+    document.getElementById('editFee').value = Number(item.fee_amount || 0);
     document.getElementById('editCapacity').value = item.capacity || 1;
-
     document.getElementById('editModal').classList.add('show');
+    document.getElementById('editFee').focus();
   }
 
-  function closeModal(modalId) {
-    document.getElementById(modalId).classList.remove('show');
+  function closeModal(id) {
+    document.getElementById(id).classList.remove('show');
   }
 
   async function loadConsultationTypes() {
     const loading = document.getElementById('typesLoading');
-    const tableContainer = document.getElementById('typesTableContainer');
-    const emptyState = document.getElementById('typesEmptyState');
-    const tbody = document.getElementById('typesTableBody');
-
-    loading.style.display = 'flex';
-    tableContainer.style.display = 'none';
-    emptyState.style.display = 'none';
-
+    const grid = document.getElementById('typesGrid');
+    const empty = document.getElementById('typesEmptyState');
+    loading.hidden = false;
     try {
-      const resp = await fetch('/api/doctor/consultation-types?all=true');
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
-      consultationTypesList = Array.isArray(data) ? data : (data.consultation_types || []);
-
-      loading.style.display = 'none';
-
-      if (consultationTypesList.length === 0) {
-        emptyState.style.display = 'block';
-        return;
-      }
-
-      tbody.innerHTML = '';
-      consultationTypesList.forEach(ct => {
-        const tr = document.createElement('tr');
-        const kindBadge = ct.kind === 'HEALTH_CAMP' ? 'badge-partial' :
-                          ct.kind === 'QUICK' ? 'badge-open' : 'badge-primary';
-        const isActive = ct.is_active !== false && ct.is_active !== 0;
-
-        tr.innerHTML = `
-          <td><span class="badge ${kindBadge}">${escapeHtml(ct.kind || 'STANDARD')}</span></td>
-          <td>${ct.duration_minutes} mins</td>
-          <td>${MediSlotMoney.formatINR(ct.fee_amount || 0)}</td>
-          <td><span class="badge badge-secondary">${ct.capacity} seat${ct.capacity > 1 ? 's' : ''}</span></td>
-          <td>
-            <span class="badge ${isActive ? 'badge-open' : 'badge-blocked'}">
-              ${isActive ? 'Active' : 'Inactive'}
-            </span>
-          </td>
-          <td style="text-align: right; white-space: nowrap;">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="openEditModal('${escapeHtml(ct.id)}')">
-              Edit
-            </button>
-            <button type="button" class="btn btn-outline-danger btn-sm" style="margin-left: 6px;" onclick="handleDeleteType('${escapeHtml(ct.id)}')">
-              Deactivate
-            </button>
-          </td>
-        `;
-        tbody.appendChild(tr);
-      });
-
-      tableContainer.style.display = 'block';
-
-    } catch (err) {
-      console.warn('Consultation types fetch error:', err);
-      loading.style.display = 'none';
-      showAlert('Could not load consultation types from API. Please try again.', 'danger');
-      emptyState.style.display = 'block';
+      const response = await fetch('/api/doctor/consultation-types?all=true');
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || data.error || 'Could not load consultation types.');
+      consultationTypesList = (Array.isArray(data) ? data : (data.consultation_types || []))
+        .sort((a, b) => Number(b.is_active !== false) - Number(a.is_active !== false));
+      grid.innerHTML = consultationTypesList.map(type => {
+        const active = type.is_active !== false && type.is_active !== 0;
+        const fee = Number(type.fee_amount || 0);
+        return `
+          <article class="type-card${active ? '' : ' is-inactive'}">
+            <div class="type-card-header">
+              <h3>${esc(MediSlotText.kind(type.kind))}</h3>
+              <span class="badge ${active ? 'badge-open' : 'badge-blocked'}">${active ? 'Bookable' : 'Off'}</span>
+            </div>
+            <div class="type-card-facts">
+              <div><span>Fee</span><strong>${fee > 0 ? MediSlotMoney.formatINR(fee, 0) : 'Free'}</strong></div>
+              <div><span>Length</span><strong>${Number(type.duration_minutes || 0)} min</strong></div>
+              <div><span>Seats</span><strong>${Number(type.capacity || 1)}</strong></div>
+            </div>
+            ${active ? `
+            <div class="type-card-actions">
+              <button type="button" class="btn btn-outline-danger btn-sm" data-deactivate="${esc(type.id)}">Turn off</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-edit="${esc(type.id)}">Edit</button>
+            </div>` : ''}
+          </article>`;
+      }).join('');
+      grid.querySelectorAll('[data-edit]').forEach(button => button.addEventListener('click', () => openEditModal(button.dataset.edit)));
+      grid.querySelectorAll('[data-deactivate]').forEach(button => button.addEventListener('click', () => handleDeleteType(button.dataset.deactivate)));
+      grid.hidden = consultationTypesList.length === 0;
+      empty.hidden = consultationTypesList.length > 0;
+    } catch (error) {
+      showAlert(error.message, 'danger');
+    } finally {
+      loading.hidden = true;
     }
   }
 
-  async function handleAddTypeSubmit(e) {
-    e.preventDefault();
-    const btn = document.getElementById('addSubmitBtn');
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner" style="margin-right: 6px;"></span> Creating...';
+  async function submitJson(url, payload) {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload ? JSON.stringify(payload) : undefined,
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.message || data.error || 'The request failed.');
+    return data;
+  }
 
-    const payload = {
-      kind: document.getElementById('addKind').value,
-      fee_amount: parseFloat(document.getElementById('addFee').value),
-      capacity: parseInt(document.getElementById('addCapacity').value),
-    };
-
+  async function handleAddTypeSubmit(event) {
+    event.preventDefault();
+    const button = document.getElementById('addSubmitBtn');
+    button.disabled = true;
+    const kind = document.getElementById('addKind').value;
     try {
-      const resp = await fetch('/doctor/consultation-types/create', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+      await submitJson('/doctor/consultation-types/create', {
+        kind,
+        fee_amount: parseFloat(document.getElementById('addFee').value),
+        capacity: parseInt(document.getElementById('addCapacity').value, 10),
       });
-
-      const resData = await resp.json();
-
-      if (resp.ok) {
-        closeModal('addModal');
-        showAlert(`${payload.kind} consultation type created successfully!`, 'success');
-        await loadConsultationTypes();
-      } else {
-        showAlert(resData.message || 'Failed to create consultation type.', 'danger');
-      }
-    } catch (err) {
-      showAlert('Network error while creating consultation type.', 'danger');
+      closeModal('addModal');
+      showAlert(`${MediSlotText.kind(kind)} added. Add weekly hours for it so patients can book.`);
+      MediSlotDoctor._types = null;
+      loadConsultationTypes();
+    } catch (error) {
+      showAlert(error.message, 'danger');
     } finally {
-      btn.disabled = false;
-      btn.textContent = 'Create Type';
+      button.disabled = false;
     }
   }
 
-  async function handleEditTypeSubmit(e) {
-    e.preventDefault();
-    const btn = document.getElementById('editSubmitBtn');
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner" style="margin-right: 6px;"></span> Saving...';
-
-    const typeId = document.getElementById('editTypeId').value;
-    const payload = {
-      fee_amount: parseFloat(document.getElementById('editFee').value),
-      capacity: parseInt(document.getElementById('editCapacity').value),
-    };
-
+  async function handleEditTypeSubmit(event) {
+    event.preventDefault();
+    const button = document.getElementById('editSubmitBtn');
+    button.disabled = true;
     try {
-      const resp = await fetch(`/doctor/consultation-types/${encodeURIComponent(typeId)}/update`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+      await submitJson(`/doctor/consultation-types/${encodeURIComponent(document.getElementById('editTypeId').value)}/update`, {
+        fee_amount: parseFloat(document.getElementById('editFee').value),
+        capacity: parseInt(document.getElementById('editCapacity').value, 10),
       });
-
-      const resData = await resp.json();
-
-      if (resp.ok) {
-        closeModal('editModal');
-        showAlert('Consultation type updated successfully!', 'success');
-        await loadConsultationTypes();
-      } else {
-        showAlert(resData.message || 'Failed to update consultation type.', 'danger');
-      }
-    } catch (err) {
-      showAlert('Network error while updating consultation type.', 'danger');
+      closeModal('editModal');
+      showAlert('Saved.');
+      loadConsultationTypes();
+    } catch (error) {
+      showAlert(error.message, 'danger');
     } finally {
-      btn.disabled = false;
-      btn.textContent = 'Save Changes';
+      button.disabled = false;
     }
   }
 
   async function handleDeleteType(id) {
-    if (!confirm('Are you sure you want to deactivate this consultation type? Existing booked appointments will not be affected.')) {
-      return;
-    }
-
+    if (!window.confirm('Turn off this consultation type? Existing bookings are kept; no new bookings are taken.')) return;
     try {
-      const resp = await fetch(`/doctor/consultation-types/${encodeURIComponent(id)}/delete`, {
-        method: 'POST',
-      });
-      const resData = await resp.json();
-
-      if (resp.ok) {
-        showAlert('Consultation type deactivated successfully.', 'success');
-        await loadConsultationTypes();
-      } else {
-        showAlert(resData.message || 'Failed to deactivate consultation type.', 'danger');
-      }
-    } catch (err) {
-      showAlert('Network error occurred while deactivating consultation type.', 'danger');
+      await submitJson(`/doctor/consultation-types/${encodeURIComponent(id)}/delete`);
+      showAlert('Consultation type turned off.');
+      loadConsultationTypes();
+    } catch (error) {
+      showAlert(error.message, 'danger');
     }
-  }
-
-  function escapeHtml(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
   }
 </script>
 {% endblock %}

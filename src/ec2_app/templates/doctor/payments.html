@@ -10,39 +10,36 @@
     <div class="page-header">
       <div>
         <h1 class="page-title">Payments</h1>
-        <p class="page-subtitle">Payment ledger for appointments booked with you</p>
+        <p class="page-subtitle">Patients pay at the clinic. A visit marked completed counts as paid.</p>
       </div>
-      <button type="button" class="btn btn-secondary btn-sm" onclick="loadPayments()">Refresh</button>
+      <button type="button" class="btn btn-secondary btn-sm" id="refreshPayments">Refresh</button>
     </div>
 
-    <div class="alert alert-info" style="margin-bottom: 1.5rem;">
-      MediSlot does not process payments. “Initiated” records are due at the clinic and are not confirmed charges.
+    <div id="paymentsError" class="page-alert" hidden></div>
+
+    <div class="stats-grid">
+      <div class="stat-card tone-warning"><div class="stat-label">Due at clinic</div><div class="stat-value" id="totalDue">—</div><div class="stat-sub" id="countDue"></div></div>
+      <div class="stat-card tone-success"><div class="stat-label">Collected</div><div class="stat-value" id="totalPaid">—</div><div class="stat-sub" id="countPaid"></div></div>
     </div>
 
-    <div id="paymentsError" class="alert alert-danger" style="display: none;"></div>
-    <div id="paymentsLoading" class="loading-container">
-      <div class="spinner spinner-lg"></div>
-      <p>Loading payment records...</p>
+    <div class="filter-bar">
+      <div class="segment-control" role="group" aria-label="Show payments">
+        <button type="button" class="btn btn-sm active" data-payment-filter="" aria-pressed="true">All</button>
+        <button type="button" class="btn btn-sm" data-payment-filter="INITIATED" aria-pressed="false">Due</button>
+        <button type="button" class="btn btn-sm" data-payment-filter="SUCCESS" aria-pressed="false">Collected</button>
+      </div>
     </div>
-    <div id="paymentsTableContainer" class="table-container" style="display: none;">
+
+    <div id="paymentsLoading" class="loading-container"><div class="spinner spinner-lg"></div></div>
+    <div id="paymentsTableContainer" class="table-container" hidden>
       <table class="table">
-        <thead>
-          <tr>
-            <th>Recorded</th>
-            <th>Appointment</th>
-            <th>Patient</th>
-            <th>Consultation</th>
-            <th>Amount</th>
-            <th>Status</th>
-            <th>Method</th>
-          </tr>
-        </thead>
+        <thead><tr><th>Visit</th><th>Patient</th><th>Type</th><th class="num">Amount</th><th>Status</th></tr></thead>
         <tbody id="paymentsTableBody"></tbody>
       </table>
     </div>
-    <div id="paymentsEmpty" class="empty-state" style="display: none;">
-      <div class="empty-title">No Payment Records</div>
-      <p class="empty-desc">Payment ledger entries for your appointments will appear here.</p>
+    <div id="paymentsEmpty" class="empty-state" hidden>
+      <div class="empty-title">No payments here</div>
+      <p class="empty-desc">Payments appear when patients book a paid visit.</p>
     </div>
   </main>
 </div>
@@ -51,65 +48,65 @@
 {% block scripts %}
 <script>
   const doctorTimeZone = {{ doctor_timezone|tojson }};
+  const esc = MediSlotText.escape;
+  let payments = [];
+  let filter = '';
 
-  document.addEventListener('DOMContentLoaded', loadPayments);
+  document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('refreshPayments').addEventListener('click', loadPayments);
+    document.querySelectorAll('[data-payment-filter]').forEach(button => button.addEventListener('click', () => {
+      filter = button.dataset.paymentFilter;
+      document.querySelectorAll('[data-payment-filter]').forEach(other => {
+        other.classList.toggle('active', other === button);
+        other.setAttribute('aria-pressed', String(other === button));
+      });
+      render();
+    }));
+    loadPayments();
+  });
 
   async function loadPayments() {
-    const loading = document.getElementById('paymentsLoading');
-    const container = document.getElementById('paymentsTableContainer');
-    const empty = document.getElementById('paymentsEmpty');
-    const error = document.getElementById('paymentsError');
-    loading.style.display = 'flex';
-    container.style.display = 'none';
-    empty.style.display = 'none';
-    error.style.display = 'none';
-
+    document.getElementById('paymentsLoading').hidden = false;
+    document.getElementById('paymentsError').hidden = true;
     try {
       const response = await fetch('/api/doctor/payments');
       const result = await response.json();
-      if (!response.ok) throw new Error(result.message || `HTTP ${response.status}`);
-      const payments = result.payments || [];
-      loading.style.display = 'none';
-
-      if (!payments.length) {
-        empty.style.display = 'block';
-        return;
-      }
-
-      document.getElementById('paymentsTableBody').innerHTML = payments.map(payment => `
-        <tr>
-          <td>${escapeHtml(MediSlotTime.formatAppointmentTime(payment.created_at, doctorTimeZone))}</td>
-          <td>
-            <strong>${escapeHtml(MediSlotTime.formatAppointmentTime(payment.appointment_time, doctorTimeZone))}</strong>
-            <small>${escapeHtml(payment.appointment_id || '')}</small>
-          </td>
-          <td>${escapeHtml(payment.patient_name || 'Registered Patient')}</td>
-          <td>${escapeHtml(payment.consultation_type_name || 'Consultation')}</td>
-          <td>${MediSlotMoney.formatINR(payment.amount || 0)}</td>
-          <td>${escapeHtml(paymentStatusLabel(payment.payment_status))}</td>
-          <td>${escapeHtml(String(payment.payment_method || 'Not recorded').replaceAll('_', ' '))}</td>
-        </tr>
-      `).join('');
-      container.style.display = 'block';
-    } catch (exception) {
-      loading.style.display = 'none';
-      error.textContent = `Could not load payment records: ${exception.message}`;
-      error.style.display = 'block';
+      if (!response.ok) throw new Error(result.message || result.error || 'Could not load payments.');
+      payments = result.payments || [];
+      render();
+    } catch (error) {
+      MediSlotPageAlert.show('paymentsError', error.message, 'danger');
+    } finally {
+      document.getElementById('paymentsLoading').hidden = true;
     }
   }
 
-  function paymentStatusLabel(status) {
-    if (status === 'INITIATED') return 'Due at clinic';
-    return status ? String(status).replaceAll('_', ' ') : 'Not recorded';
+  function isCancelled(payment) {
+    return String(payment.appointment_status || '').startsWith('CANCELLED');
   }
 
-  function escapeHtml(value) {
-    return String(value ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
+  function render() {
+    const due = payments.filter(p => p.payment_status === 'INITIATED' && !isCancelled(p));
+    const paid = payments.filter(p => p.payment_status === 'SUCCESS');
+    const sum = list => list.reduce((total, p) => total + Number(p.amount || 0), 0);
+    document.getElementById('totalDue').textContent = MediSlotMoney.formatINR(sum(due), 0);
+    document.getElementById('countDue').textContent = `${due.length} visit${due.length === 1 ? '' : 's'}`;
+    document.getElementById('totalPaid').textContent = MediSlotMoney.formatINR(sum(paid), 0);
+    document.getElementById('countPaid').textContent = `${paid.length} visit${paid.length === 1 ? '' : 's'}`;
+
+    const rows = payments.filter(p => !filter || (p.payment_status === filter && !(filter === 'INITIATED' && isCancelled(p))));
+    document.getElementById('paymentsTableBody').innerHTML = rows.map(payment => `
+      <tr>
+        <td><strong>${esc(MediSlotTime.formatShort(payment.appointment_time, doctorTimeZone))}</strong></td>
+        <td>${esc(payment.patient_name || 'Patient')}</td>
+        <td>${esc(MediSlotText.kind(payment.consultation_type_name))}</td>
+        <td class="num">${MediSlotMoney.formatINR(payment.amount || 0, 0)}</td>
+        <td>${isCancelled(payment)
+          ? MediSlotStatus.badgeHtml('APPOINTMENT', payment.appointment_status)
+          : MediSlotStatus.badgeHtml('PAYMENT', payment.payment_status)}</td>
+      </tr>`).join('');
+    document.getElementById('paymentsTableContainer').hidden = rows.length === 0;
+    document.getElementById('paymentsEmpty').hidden = rows.length > 0;
   }
 </script>
 {% endblock %}

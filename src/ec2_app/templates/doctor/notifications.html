@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+
+{% block title %}Notifications | MediSlot{% endblock %}
+
+{% block content %}
+<div class="app-wrapper">
+  {% include "doctor/_sidebar.html" %}
+  <main class="main-content">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Notifications</h1>
+        <p class="page-subtitle">Bookings, cancellations and reschedules for your patients.</p>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" id="refreshNotifications">Refresh</button>
+    </div>
+    {% include "_notifications_panel.html" %}
+  </main>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  document.addEventListener('DOMContentLoaded', () => {
+    const load = () => MediSlotNotifications.load('/api/doctor/notifications');
+    document.getElementById('refreshNotifications').addEventListener('click', load);
+    load();
+  });
+</script>
+{% endblock %}

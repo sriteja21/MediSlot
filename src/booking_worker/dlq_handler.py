@@ -1,5 +1,4 @@
 import logging
-from datetime import datetime
 
 from handler import (
     TERMINAL_STATUSES,
@@ -9,6 +8,7 @@ from handler import (
     _mark_declined_without_reservation,
     _release_reserved_slot_and_decline,
     _request_from_message,
+    _utc_datetime,
 )
 from shared.booking import slot_sk_for
 from shared.database import execute_query
@@ -18,12 +18,12 @@ FAILURE_MESSAGE = "We could not complete your booking. Please try again."
 CANCELLED = {"CANCELLED", "CANCELLED_BY_PATIENT", "CANCELLED_BY_DOCTOR"}
 
 
-def _appointment_is_active(appointment_id):
+def _appointment_status(appointment_id):
     rows = execute_query(
         "SELECT appointment_status FROM appointments WHERE appointment_id = %s LIMIT 1",
         (appointment_id,),
     )
-    return bool(rows) and rows[0]["appointment_status"] not in CANCELLED
+    return rows[0]["appointment_status"] if rows else None
 
 
 def lambda_handler(event, context):
@@ -36,11 +36,15 @@ def lambda_handler(event, context):
                 continue
 
             request["user_id"], request["scope_key"] = user_id, scope_key
-            requested_start = datetime.fromisoformat(str(request["appointment_datetime"]).replace("Z", "+00:00"))
-            request["slot_sk"] = slot_sk_for(request["consultation_type_id"], requested_start)
+            request["slot_sk"] = slot_sk_for(
+                request["consultation_type_id"], _utc_datetime(request["appointment_datetime"]),
+            )
             appointment_id, _ = _appointment_ids(request)
-            if _appointment_is_active(appointment_id):
-                _mark_confirmed(request, appointment_id, True)
+            status = _appointment_status(appointment_id)
+            if status:
+                # RDS committed; only the request status update was lost. If the
+                # appointment was cancelled since, the cancel already freed the seat.
+                _mark_confirmed(request, appointment_id, status not in CANCELLED)
             elif request.get("slot_reserved"):
                 _release_reserved_slot_and_decline(request, FAILURE_MESSAGE)
             else:

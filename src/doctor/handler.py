@@ -29,30 +29,13 @@ from zoneinfo import ZoneInfo
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError
 
 # Ensure shared modules can be imported
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from shared.config import get_required_env, get_ssm_parameter
-from shared.database import (
-    database_connection,
-    database_transaction,
-    execute_query,
-    execute_write,
-)
-from shared.booking import calculate_refund, format_money, load_refund_policy
-from shared.notifications import publish_appointment_notification
-from read_api.service import (
-    convert_booked_seat_to_hold,
-    convert_held_seat_to_booked,
-    get_slot_by_id,
-    local_day_utc_bounds,
-    query_doctor_slots,
-    release_slot_seat,
-    slot_belongs_to_doctor,
-    slot_id_for_datetime,
-)
+from shared.database import database_transaction, execute_query, execute_write
+from shared.notifications import list_notifications
+from read_api.service import local_day_utc_bounds, query_doctor_slots
 
 # ============================================================
 # LOGGING SETUP
@@ -99,7 +82,7 @@ ROUTE_METHODS = {
     "/doctors/me/dashboard": {"GET"},
     "/doctors/me/payments": {"GET"},
     "/doctors/me/refunds": {"GET"},
-    "/doctors/me/appointments/{id}/cancel": {"POST"},
+    "/doctors/me/notifications": {"GET"},
 }
 
 # AWS resource singletons
@@ -221,53 +204,26 @@ def normalize_path(path: str) -> str:
     return path
 
 
-def parse_route(raw_path: str) -> tuple[str, str | None]:
-    """
-    Parse a normalized URL path into a recognized route pattern and resource ID.
+STATIC_ROUTES = {
+    "photo-upload-url", "consultation-types", "availability", "blackouts",
+    "dashboard", "payments", "refunds", "notifications",
+}
+RESOURCE_ROUTES = {"consultation-types", "availability", "blackouts"}
 
-    Returns:
-        tuple (route_pattern, resource_id)
-    """
+
+def parse_route(raw_path: str) -> tuple[str, str | None]:
+    """Map a request path to its route pattern and optional resource ID."""
     path = normalize_path(raw_path)
     segments = [s for s in path.split("/") if s]
-
-    if len(segments) >= 2 and segments[0].lower() == "doctors" and segments[1].lower() == "me":
-        if len(segments) == 2:
-            return ("/doctors/me", None)
-
-        third = segments[2].lower()
-        if len(segments) == 3:
-            if third == "photo-upload-url":
-                return ("/doctors/me/photo-upload-url", None)
-            if third == "consultation-types":
-                return ("/doctors/me/consultation-types", None)
-            if third == "availability":
-                return ("/doctors/me/availability", None)
-            if third == "blackouts":
-                return ("/doctors/me/blackouts", None)
-            if third == "dashboard":
-                return ("/doctors/me/dashboard", None)
-            if third == "payments":
-                return ("/doctors/me/payments", None)
-            if third == "refunds":
-                return ("/doctors/me/refunds", None)
-
-        elif len(segments) == 4:
-            resource_id = segments[3]
-            if third == "consultation-types":
-                return ("/doctors/me/consultation-types/{id}", resource_id)
-            if third == "availability":
-                return ("/doctors/me/availability/{id}", resource_id)
-            if third == "blackouts":
-                return ("/doctors/me/blackouts/{id}", resource_id)
-
-        elif len(segments) == 5:
-            if (
-                third == "appointments"
-                and segments[4].lower() == "cancel"
-            ):
-                return ("/doctors/me/appointments/{id}/cancel", segments[3])
-
+    if [part.lower() for part in segments[:2]] != ["doctors", "me"]:
+        return (path, None)
+    if len(segments) == 2:
+        return ("/doctors/me", None)
+    section = segments[2].lower()
+    if len(segments) == 3 and section in STATIC_ROUTES:
+        return (f"/doctors/me/{section}", None)
+    if len(segments) == 4 and section in RESOURCE_ROUTES:
+        return (f"/doctors/me/{section}/{{id}}", segments[3])
     return (path, None)
 
 
@@ -606,7 +562,7 @@ def create_consultation_type(doctor_id: str, body: dict[str, Any]) -> dict[str, 
         """,
         (new_id, doctor_id, kind, fee_decimal, capacity),
     )
-    trigger_slot_materialisation()
+    trigger_slot_materialisation(doctor_id)
 
     created_record = {
         "id": new_id,
@@ -687,7 +643,7 @@ def update_consultation_type(
     sql = f"UPDATE consultation_types SET {', '.join(update_clauses)} WHERE consultation_type_id = %s AND doctor_id = %s"
     params.extend([ct_id, doctor_id])
     execute_write(sql, tuple(params))
-    trigger_slot_materialisation()
+    trigger_slot_materialisation(doctor_id)
 
     # Fetch updated record
     updated_rows = execute_query(
@@ -728,7 +684,7 @@ def delete_consultation_type(doctor_id: str, ct_id: str) -> dict[str, Any]:
         "UPDATE consultation_types SET is_active = FALSE WHERE consultation_type_id = %s AND doctor_id = %s",
         (ct_id, doctor_id),
     )
-    trigger_slot_materialisation()
+    trigger_slot_materialisation(doctor_id)
     return format_response(
         200,
         {
@@ -856,7 +812,7 @@ def _future_doctor_appointments(doctor_id: str) -> list[dict[str, Any]]:
           ON ct.consultation_type_id = a.consultation_type_id
         JOIN consultation_catalog catalog
           ON catalog.consultation_type_id = ct.catalog_type_id
-        WHERE ct.doctor_id = %s
+        WHERE a.doctor_id = %s
           AND a.appointment_datetime >= UTC_TIMESTAMP(3)
           AND a.appointment_status IN ('PENDING', 'CONFIRMED')
         ORDER BY a.appointment_datetime ASC
@@ -938,7 +894,7 @@ def _blackout_appointment_conflicts(
           ON ct.consultation_type_id = a.consultation_type_id
         JOIN consultation_catalog catalog
           ON catalog.consultation_type_id = ct.catalog_type_id
-        WHERE ct.doctor_id = %s
+        WHERE a.doctor_id = %s
           AND a.appointment_status IN ('PENDING', 'CONFIRMED')
           AND a.appointment_datetime < %s
           AND DATE_ADD(
@@ -1013,7 +969,7 @@ def create_availability(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """,
         (pattern_id, ct_id, day_of_week, start_local_time, end_local_time),
     )
-    trigger_slot_materialisation()
+    trigger_slot_materialisation(doctor_id)
 
     created_pattern = {
         "id": pattern_id,
@@ -1071,7 +1027,7 @@ def delete_availability(doctor_id: str, pattern_id: str) -> dict[str, Any]:
         "DELETE FROM availability_patterns WHERE pattern_id = %s",
         (pattern_id,),
     )
-    trigger_slot_materialisation()
+    trigger_slot_materialisation(doctor_id)
     return format_response(
         200,
         {
@@ -1189,7 +1145,7 @@ def update_availability(
             pattern_id,
         ),
     )
-    trigger_slot_materialisation()
+    trigger_slot_materialisation(doctor_id)
     return format_response(
         200,
         {
@@ -1243,7 +1199,6 @@ def list_blackouts(doctor_id: str, query_params: dict[str, str]) -> dict[str, An
         start_utc = start_value.replace(tzinfo=timezone.utc) if start_value.tzinfo is None else start_value
         end_utc = end_value.replace(tzinfo=timezone.utc) if end_value.tzinfo is None else end_value
         local_start = start_utc.astimezone(doctor_timezone)
-        local_end = end_utc.astimezone(doctor_timezone)
         blackout_date = local_start.date()
         if parsed_from and blackout_date < parsed_from:
             continue
@@ -1331,7 +1286,7 @@ def create_blackout(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """,
         (blackout_id, doctor_id, start_utc, end_utc, clean_reason),
     )
-    trigger_slot_materialisation()
+    trigger_slot_materialisation(doctor_id)
 
     created_blackout = {
         "id": blackout_id,
@@ -1358,7 +1313,7 @@ def delete_blackout(doctor_id: str, blackout_id: str) -> dict[str, Any]:
         "DELETE FROM blackout_dates WHERE blackout_id = %s AND doctor_id = %s",
         (blackout_id, doctor_id),
     )
-    trigger_slot_materialisation()
+    trigger_slot_materialisation(doctor_id)
     return format_response(
         200,
         {
@@ -1415,8 +1370,7 @@ def get_dashboard(doctor_id: str) -> dict[str, Any]:
     upcoming_query = """
         SELECT COUNT(*) AS cnt
                 FROM appointments a
-                JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
-                WHERE ct.doctor_id = %s
+                WHERE a.doctor_id = %s
                     AND a.appointment_status = 'CONFIRMED'
                     AND a.appointment_datetime >= UTC_TIMESTAMP()
     """
@@ -1433,8 +1387,7 @@ def get_dashboard(doctor_id: str) -> dict[str, Any]:
         """
         SELECT COUNT(*) AS cnt
                 FROM appointments a
-                JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
-                WHERE ct.doctor_id = %s
+                WHERE a.doctor_id = %s
                     AND a.appointment_status = 'CONFIRMED'
                     AND a.appointment_datetime >= %s
                     AND a.appointment_datetime < %s
@@ -1456,8 +1409,7 @@ def get_dashboard(doctor_id: str) -> dict[str, Any]:
                         SELECT COUNT(DISTINCT CONCAT(a.consultation_type_id, '#',
                                              UNIX_TIMESTAMP(a.appointment_datetime))) AS cnt
                         FROM appointments a
-                        JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
-                        WHERE ct.doctor_id = %s
+                        WHERE a.doctor_id = %s
                             AND a.appointment_datetime >= %s
                             AND a.appointment_datetime < %s
             """,
@@ -1469,8 +1421,7 @@ def get_dashboard(doctor_id: str) -> dict[str, Any]:
     patients_query = """
                 SELECT COUNT(DISTINCT a.patient_id) AS cnt
                 FROM appointments a
-                JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
-                WHERE ct.doctor_id = %s
+                WHERE a.doctor_id = %s
                     AND a.appointment_status = 'COMPLETED'
     """
     patients_rows = execute_query(patients_query, (doctor_id,))
@@ -1506,7 +1457,7 @@ def get_dashboard(doctor_id: str) -> dict[str, Any]:
         LEFT JOIN patients p ON p.patient_id = a.patient_id
         JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
         JOIN consultation_catalog catalog ON catalog.consultation_type_id = ct.catalog_type_id
-        WHERE ct.doctor_id = %s
+        WHERE a.doctor_id = %s
         ORDER BY a.created_at DESC
         LIMIT 8
         """,
@@ -1551,7 +1502,7 @@ def get_doctor_payments(doctor_id: str) -> dict[str, Any]:
         JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
         JOIN consultation_catalog catalog ON catalog.consultation_type_id = ct.catalog_type_id
         LEFT JOIN patients p ON p.patient_id = a.patient_id
-        WHERE ct.doctor_id = %s
+        WHERE a.doctor_id = %s
         ORDER BY pay.created_at DESC
         """,
         (doctor_id,),
@@ -1582,129 +1533,12 @@ def get_doctor_refunds(doctor_id: str) -> dict[str, Any]:
         JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
         JOIN consultation_catalog catalog ON catalog.consultation_type_id = ct.catalog_type_id
         LEFT JOIN patients p ON p.patient_id = a.patient_id
-        WHERE ct.doctor_id = %s
+        WHERE a.doctor_id = %s
         ORDER BY r.created_at DESC
         """,
         (doctor_id,),
     )
     return format_response(200, {"refunds": refunds})
-
-
-def cancel_doctor_appointment(doctor_id: str, appointment_id: str) -> dict[str, Any]:
-    rows = execute_query(
-        """
-        SELECT a.appointment_id, a.patient_id, a.consultation_type_id,
-               a.appointment_datetime, a.appointment_status,
-               COALESCE(pay.amount, ct.fee) AS fee_amount, pay.payment_id
-        FROM appointments a
-        JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
-        LEFT JOIN payments pay ON pay.payment_id = (
-            SELECT p.payment_id FROM payments p
-            WHERE p.appointment_id = a.appointment_id
-            ORDER BY p.created_at DESC LIMIT 1
-        )
-        WHERE a.appointment_id = %s AND ct.doctor_id = %s
-        LIMIT 1
-        """,
-        (appointment_id, doctor_id),
-    )
-    if not rows:
-        return format_response(404, {"error": "Appointment not found."})
-    appointment = rows[0]
-    if appointment["appointment_status"] != "CONFIRMED":
-        return format_response(409, {"error": "Only confirmed appointments can be cancelled."})
-
-    refund = calculate_refund(
-        appointment["fee_amount"],
-        appointment["appointment_datetime"],
-        datetime.now(timezone.utc),
-        cancellation_by="doctor",
-        policy=load_refund_policy(),
-    )
-    appointment_datetime = appointment["appointment_datetime"].replace(tzinfo=timezone.utc)
-    slot_id = slot_id_for_datetime(
-        str(appointment["consultation_type_id"]),
-        appointment_datetime,
-    )
-    slot = get_slot_by_id(slot_id)
-    if not slot_belongs_to_doctor(slot, doctor_id):
-        logger.error(
-            "Doctor cancellation cannot find an owned slot. appointment_id=%s doctor_id=%s",
-            appointment_id,
-            doctor_id,
-        )
-        return format_response(409, {"error": "Appointment slot is unavailable for cancellation."})
-
-    seat_held = False
-    try:
-        convert_booked_seat_to_hold(slot)
-        seat_held = True
-        with database_transaction() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    UPDATE appointments
-                    SET appointment_status = 'CANCELLED_BY_DOCTOR'
-                    WHERE appointment_id = %s
-                      AND appointment_status = 'CONFIRMED'
-                    """,
-                    (appointment_id,),
-                )
-                if cursor.rowcount != 1:
-                    raise RuntimeError("Appointment was changed by another request.")
-                if appointment.get("payment_id") and refund["refund_amount"] > 0:
-                    cursor.execute(
-                        """
-                        INSERT INTO refunds (
-                            refund_id, payment_id, refund_amount, refund_status
-                        ) VALUES (%s, %s, %s, 'PENDING')
-                        """,
-                        (
-                            str(uuid.uuid4()),
-                            appointment["payment_id"],
-                            refund["refund_amount"],
-                        ),
-                    )
-    except Exception:
-        logger.exception("Doctor cancellation failed. appointment_id=%s", appointment_id)
-        if seat_held:
-            try:
-                convert_held_seat_to_booked(slot)
-            except Exception:
-                logger.exception("Doctor cancellation seat compensation failed. appointment_id=%s", appointment_id)
-        return format_response(
-            500,
-            {"error": "Cancellation could not be completed. Please retry or contact support."},
-        )
-
-    try:
-        release_slot_seat(slot, held=True)
-    except Exception:
-        logger.exception("Appointment %s was cancelled but its slot hold could not be released.", appointment_id)
-    try:
-        publish_appointment_notification(
-            appointment_id=appointment_id,
-            event_type="APPOINTMENT_CANCELLED_BY_DOCTOR",
-            patient_id=str(appointment["patient_id"]),
-            consultation_type_id=str(appointment["consultation_type_id"]),
-            appointment_datetime=appointment_datetime,
-            message=(
-                f"Your doctor cancelled appointment {appointment_id}. "
-                f"Refund ledger amount: INR {format_money(refund['refund_amount'])}."
-            ),
-        )
-    except Exception:
-        logger.exception("Appointment %s was cancelled but notification failed.", appointment_id)
-    return format_response(
-        200,
-        {
-            "appointment_id": appointment_id,
-            "status": "CANCELLED_BY_DOCTOR",
-            "refund_amount": refund["refund_amount"],
-            "refund_percent": refund["refund_percent"],
-            "refund_tier": refund["tier"],
-        },
-    )
 
 
 # ============================================================
@@ -1817,10 +1651,8 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
         elif route_pattern == "/doctors/me/refunds":
             return get_doctor_refunds(doctor_id)
 
-        elif route_pattern == "/doctors/me/appointments/{id}/cancel":
-            if not resource_id:
-                return format_response(400, {"error": "Appointment ID is required in URL path."})
-            return cancel_doctor_appointment(doctor_id, resource_id)
+        elif route_pattern == "/doctors/me/notifications":
+            return format_response(200, {"notifications": list_notifications(doctor_id)})
 
         return format_response(404, {"error": f"Route not found: {raw_path}"})
 

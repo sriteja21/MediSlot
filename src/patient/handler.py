@@ -7,41 +7,28 @@ import logging
 import os
 import re
 import time
-import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
 import boto3
-from boto3.dynamodb.conditions import Key
 from botocore.exceptions import BotoCoreError, ClientError
-from shared.booking import calculate_refund, format_money, load_refund_policy, slot_sk_for
-from shared.database import database_transaction, execute_query, execute_write
-from shared.notifications import publish_appointment_notification
+from shared.booking import calculate_refund, load_refund_policy, slot_sk_for
+from shared.database import execute_query, execute_write
+from shared.notifications import list_notifications
 from shared.waitlist import accept_waitlist_offer, join_waitlist, list_waitlists, remove_waitlist
-from read_api.service import (
-    convert_booked_seat_to_hold,
-    get_slot_by_id,
-    release_slot_seat,
-    convert_held_seat_to_booked,
-    slot_availability_state,
-    slot_id_for_datetime,
-)
+from read_api.service import get_slot_by_id, slot_availability_state, slot_id_for_datetime
 
 
 logger = logging.getLogger(__name__)
 BOOKING_QUEUE_URL = os.environ.get("BOOKING_QUEUE_URL", "").strip()
 IDEMPOTENCY_TABLE_NAME = os.environ.get("IDEMPOTENCY_TABLE", "").strip()
-WAITLIST_OFFER_TABLE_NAME = os.environ.get("WAITLIST_OFFER_TABLE", "").strip()
 _dynamodb = boto3.resource(
     "dynamodb",
     region_name=os.environ.get("AWS_REGION", "ap-south-1"),
 )
 _idempotency_table = (
     _dynamodb.Table(IDEMPOTENCY_TABLE_NAME) if IDEMPOTENCY_TABLE_NAME else None
-)
-_waitlist_offer_table = (
-    _dynamodb.Table(WAITLIST_OFFER_TABLE_NAME) if WAITLIST_OFFER_TABLE_NAME else None
 )
 BOOKING_QUEUE = boto3.client(
     "sqs",
@@ -220,6 +207,7 @@ def _submit_booking_request(
                 {"user_id": user_id, "scope_key": scope_key}
             ),
             MessageGroupId=f"{existing['doctor_id']}#{slot_sk_for(existing['consultation_type_id'], appointment_dt_utc)}",
+            MessageDeduplicationId=scope_key,
         )
     except BotoCoreError:
         logger.exception("Could not enqueue booking request.")
@@ -495,162 +483,6 @@ def _refund_quote(appointment: dict[str, Any], cancellation_by: str) -> dict[str
     )
 
 
-def _sweep_expired_waitlist_offers() -> int:
-    if not _waitlist_offer_table:
-        raise RuntimeError("Waitlist offer table is not configured for legacy offer cleanup.")
-
-    now = int(time.time())
-    query_args: dict[str, Any] = {
-        "IndexName": "gsi_live",
-        "KeyConditionExpression": (
-            Key("live_shard").eq("ACTIVE") & Key("expires_at").lte(now)
-        ),
-    }
-    expired: list[dict[str, Any]] = []
-    while True:
-        page = _waitlist_offer_table.query(**query_args)
-        expired.extend(page.get("Items", []))
-        last_key = page.get("LastEvaluatedKey")
-        if not last_key:
-            break
-        query_args["ExclusiveStartKey"] = last_key
-
-    processed = 0
-    for offer in expired:
-        try:
-            _waitlist_offer_table.update_item(
-                Key={"slot_ref": offer["slot_ref"], "patient_id": offer["patient_id"]},
-                UpdateExpression="SET #status = :expired REMOVE live_shard",
-                ConditionExpression=(
-                    "#status IN (:open, :accepting) AND expires_at <= :now"
-                ),
-                ExpressionAttributeNames={"#status": "status"},
-                ExpressionAttributeValues={
-                    ":expired": "EXPIRED",
-                    ":open": "OPEN",
-                    ":accepting": "ACCEPTING",
-                    ":now": now,
-                },
-            )
-        except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-                continue
-            raise
-
-        slot = get_slot_by_id(str(offer["slot_ref"]))
-        if not slot:
-            logger.error("Expired offer %s references missing slot.", offer.get("offer_id"))
-            continue
-        release_slot_seat(slot, held=True)
-        processed += 1
-    return processed
-
-
-def _cancel_patient_appointment(
-    patient_id: str,
-    appointment_id: str,
-) -> tuple[int, dict[str, Any]]:
-    rows = execute_query(
-        """
-        SELECT a.appointment_id, a.patient_id, a.consultation_type_id,
-               a.appointment_datetime, a.appointment_status,
-               COALESCE(pay.amount, ct.fee) AS fee_amount, pay.payment_id
-        FROM appointments a
-        JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
-        LEFT JOIN payments pay ON pay.payment_id = (
-            SELECT p.payment_id FROM payments p
-            WHERE p.appointment_id = a.appointment_id
-            ORDER BY p.created_at DESC LIMIT 1
-        )
-        WHERE a.appointment_id = %s AND a.patient_id = %s
-        LIMIT 1
-        """,
-        (appointment_id, patient_id),
-    )
-    if not rows:
-        return 404, {"message": "Appointment not found."}
-    appointment = rows[0]
-    if appointment["appointment_status"] != "CONFIRMED":
-        return 409, {"message": "Only confirmed appointments can be cancelled."}
-
-    quote = _refund_quote(appointment, "patient")
-    slot_id = slot_id_for_datetime(
-        str(appointment["consultation_type_id"]),
-        appointment["appointment_datetime"].replace(tzinfo=timezone.utc),
-    )
-    slot = get_slot_by_id(slot_id)
-    if not slot:
-        logger.error("Cannot cancel appointment %s because its slot is missing.", appointment_id)
-        return 409, {"message": "Appointment slot is unavailable for cancellation."}
-
-    seat_held = False
-    try:
-        convert_booked_seat_to_hold(slot)
-        seat_held = True
-        with database_transaction() as connection:
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    """
-                    UPDATE appointments
-                    SET appointment_status = 'CANCELLED_BY_PATIENT'
-                    WHERE appointment_id = %s
-                      AND patient_id = %s
-                      AND appointment_status = 'CONFIRMED'
-                    """,
-                    (appointment_id, patient_id),
-                )
-                if cursor.rowcount != 1:
-                    raise RuntimeError("Appointment was changed by another request.")
-                if appointment.get("payment_id") and quote["refund_amount"] > 0:
-                    cursor.execute(
-                        """
-                        INSERT INTO refunds (
-                            refund_id, payment_id, refund_amount, refund_status
-                        ) VALUES (%s, %s, %s, 'PENDING')
-                        """,
-                        (
-                            str(uuid.uuid4()),
-                            appointment["payment_id"],
-                            quote["refund_amount"],
-                        ),
-                    )
-    except Exception:
-        logger.exception("Patient cancellation failed for appointment %s.", appointment_id)
-        if seat_held:
-            try:
-                convert_held_seat_to_booked(slot)
-            except Exception:
-                logger.exception("Patient cancellation seat compensation failed.")
-        return 500, {"message": "Cancellation could not be completed. Please retry or contact support."}
-
-    try:
-        release_slot_seat(slot, held=True)
-    except Exception:
-        logger.exception("Appointment %s was cancelled but its slot hold could not be released.", appointment_id)
-    message = (
-        f"Appointment {appointment_id} was cancelled. "
-        f"Refund ledger amount: INR {format_money(quote['refund_amount'])}."
-    )
-    try:
-        publish_appointment_notification(
-            appointment_id=appointment_id,
-            event_type="APPOINTMENT_CANCELLED_BY_PATIENT",
-            patient_id=patient_id,
-            consultation_type_id=str(appointment["consultation_type_id"]),
-            appointment_datetime=appointment["appointment_datetime"].replace(tzinfo=timezone.utc),
-            message=message,
-        )
-    except Exception:
-        logger.exception("Appointment %s was cancelled but notification failed.", appointment_id)
-    return 200, {
-        "appointment_id": appointment_id,
-        "status": "CANCELLED_BY_PATIENT",
-        "refund_amount": quote["refund_amount"],
-        "refund_percent": quote["refund_percent"],
-        "refund_tier": quote["tier"],
-    }
-
-
 def _refund_preview(patient_id: str, appointment_id: str) -> tuple[int, dict[str, Any]]:
     rows = execute_query(
         """
@@ -687,10 +519,6 @@ def _refund_preview(patient_id: str, appointment_id: str) -> tuple[int, dict[str
 
 def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[str, Any]:
     event = event if isinstance(event, dict) else {}
-    if event.get("source") == "aws.events":
-        processed = _sweep_expired_waitlist_offers()
-        return _response(200, {"expired_offers_processed": processed})
-
     request_context = event.get("requestContext") or {}
     method = (
         event.get("httpMethod")
@@ -764,6 +592,9 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
                 a.appointment_id AS id,
                 a.appointment_datetime AS slot_start_utc,
                 a.appointment_status AS status,
+                a.doctor_id,
+                a.consultation_type_id,
+                a.reschedule_count,
                 COALESCE(
                     (SELECT pay.amount FROM payments pay
                      WHERE pay.appointment_id = a.appointment_id
@@ -789,7 +620,7 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
             FROM appointments a
             JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
             JOIN consultation_catalog catalog ON catalog.consultation_type_id = ct.catalog_type_id
-            JOIN doctors d ON d.doctor_id = ct.doctor_id
+            JOIN doctors d ON d.doctor_id = a.doctor_id
             JOIN hospitals h ON h.hospital_id = d.hospital_id
             WHERE a.patient_id = %s
             ORDER BY
@@ -880,14 +711,8 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
         status_code, response = _refund_preview(patient_id, path_parts[3])
         return _response(status_code, response)
 
-    if (
-        method == "POST"
-        and len(path_parts) == 5
-        and path_parts[:3] == ["patients", "me", "appointments"]
-        and path_parts[4] == "cancel"
-    ):
-        status_code, response = _cancel_patient_appointment(patient_id, path_parts[3])
-        return _response(status_code, response)
+    if method == "GET" and path == "/patients/me/notifications":
+        return _response(200, {"notifications": list_notifications(patient_id)})
 
     if method == "POST" and path == "/patients/me/appointments":
         payload = _get_request_body(event)

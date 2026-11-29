@@ -1,0 +1,118 @@
+"""Unit tests for the Milestone 6 logic that runs without AWS."""
+
+import importlib.util
+import json
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+SRC = Path(__file__).resolve().parents[2] / "src"
+
+
+def _load(name: str, relative: str):
+    spec = importlib.util.spec_from_file_location(name, SRC / relative)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+dispatcher = _load("dispatcher_handler", "notification_dispatcher/handler.py")
+reschedule = _load("reschedule_handler", "reschedule/handler.py")
+import shared.waitlist as waitlist  # noqa: E402
+
+
+def _record(detail_type: str, recipients: list[dict]) -> dict:
+    return {"messageId": "m1", "body": json.dumps({
+        "detail-type": detail_type,
+        "detail": {"event_key": "appt-1", "message": "Hi", "doctor_name": "Dr A",
+                   "appointment_datetime": "2026-12-01T10:00:00+00:00", "recipients": recipients},
+    })}
+
+
+def test_dispatcher_builds_one_notification_per_recipient():
+    notes = dispatcher._notifications_from_record(_record("AppointmentBooked", [
+        {"user_id": "p1", "email": "p@x", "role": "patient"},
+        {"user_id": "d1", "email": "d@x", "role": "doctor"},
+    ]))
+    assert [n["notification_id"] for n in notes] == ["appt-1#AppointmentBooked#p1", "appt-1#AppointmentBooked#d1"]
+    assert notes[0]["subject"] == "MediSlot: Appointment confirmed"
+
+
+def test_dispatcher_skips_already_sent_rows():
+    with mock.patch.object(dispatcher, "_persist_pending", return_value={"status": "SENT"}), \
+         mock.patch.object(dispatcher, "_send_email") as send:
+        result = dispatcher.lambda_handler({"Records": [_record("AppointmentBooked", [
+            {"user_id": "p1", "email": "p@x", "role": "patient"}])]}, None)
+    send.assert_not_called()
+    assert result == {"batchItemFailures": []}
+
+
+def test_dispatcher_marks_rejected_recipient_undeliverable_without_retry():
+    from botocore.exceptions import ClientError
+    rejected = ClientError({"Error": {"Code": "MessageRejected"}}, "SendEmail")
+    with mock.patch.object(dispatcher, "_persist_pending", return_value={"status": "PENDING"}), \
+         mock.patch.object(dispatcher, "_send_email", side_effect=rejected), \
+         mock.patch.object(dispatcher, "_set_status") as set_status:
+        result = dispatcher.lambda_handler({"Records": [_record("AppointmentBooked", [
+            {"user_id": "p1", "email": "p@x", "role": "patient"}])]}, None)
+    assert set_status.call_args[0][1] == "UNDELIVERABLE"
+    assert result == {"batchItemFailures": []}
+
+
+def test_dispatcher_retries_temporary_failures():
+    from botocore.exceptions import ClientError
+    throttled = ClientError({"Error": {"Code": "Throttling"}}, "SendEmail")
+    with mock.patch.object(dispatcher, "_persist_pending", return_value={"status": "PENDING"}), \
+         mock.patch.object(dispatcher, "_send_email", side_effect=throttled), \
+         mock.patch.object(dispatcher, "_set_status"):
+        result = dispatcher.lambda_handler({"Records": [_record("AppointmentBooked", [
+            {"user_id": "p1", "email": "p@x", "role": "patient"}])]}, None)
+    assert result == {"batchItemFailures": [{"itemIdentifier": "m1"}]}
+
+
+def test_reschedule_steps_receive_validate_context():
+    seen = {}
+    with mock.patch.dict(reschedule.ACTIONS, {"claim_target": lambda ctx: seen.update(ctx) or {"ok": True}}):
+        reschedule.lambda_handler({"action": "claim_target", "input": {
+            "appointment_id": "a1", "ctxValidate": {"target_slot_id": "ct#1"}}}, None)
+    assert seen["appointment_id"] == "a1" and seen["target_slot_id"] == "ct#1"
+
+
+def test_fault_injection_only_when_enabled(monkeypatch):
+    ctx = {"fail_at": "release_original", "original_consultation_type_id": "ct",
+           "original_datetime": "2026-12-01T10:00:00+00:00"}
+    monkeypatch.setenv("ENABLE_FAULT_INJECTION", "true")
+    with pytest.raises(reschedule.TransientSeatError):
+        reschedule.release_original(ctx)
+    monkeypatch.setenv("ENABLE_FAULT_INJECTION", "false")
+    with mock.patch.object(reschedule, "get_slot_by_id", return_value={"slot_id": "ct#1"}), \
+         mock.patch.object(reschedule, "hand_over_freed_seat") as hand_over:
+        assert reschedule.release_original(ctx) == {"original_released": True}
+    hand_over.assert_called_once()
+
+
+def test_duplicate_seat_freed_event_creates_no_second_offer():
+    slot = {"slot_id": "ct#1", "held_count": 1}
+    with mock.patch.object(waitlist, "_live_offer_count", return_value=1), \
+         mock.patch.object(waitlist, "query_all_items") as queue:
+        assert waitlist.promote_waitlist(slot, seat_already_held=True) is None
+    queue.assert_not_called()
+
+
+def test_hand_over_releases_when_nobody_waits():
+    with mock.patch.object(waitlist, "has_waiters", return_value=False), \
+         mock.patch.object(waitlist, "release_slot_seat") as release, \
+         mock.patch.object(waitlist, "convert_booked_seat_to_hold") as hold:
+        waitlist.hand_over_freed_seat({"slot_id": "ct#1"})
+    release.assert_called_once()
+    hold.assert_not_called()
+
+
+def test_hand_over_never_strands_a_hold_when_publish_fails():
+    with mock.patch.object(waitlist, "has_waiters", return_value=True), \
+         mock.patch.object(waitlist, "convert_booked_seat_to_hold"), \
+         mock.patch.object(waitlist, "publish_domain_event", side_effect=RuntimeError("down")), \
+         mock.patch.object(waitlist, "release_slot_seat") as release:
+        waitlist.hand_over_freed_seat({"slot_id": "ct#1"})  # must not raise
+    release.assert_called_once_with({"slot_id": "ct#1"}, held=True)

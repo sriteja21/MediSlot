@@ -124,14 +124,14 @@
         </div>
       </fieldset>
 
-      <button type="submit" class="btn btn-primary btn-block" id="registrationSubmit" style="margin-top: 1rem; padding: 0.9rem;">
+      <button type="submit" class="btn btn-primary btn-block auth-submit" id="registrationSubmit">
         Create Patient Account
       </button>
     </form>
 
     <div class="auth-footer">
       <span>Already have an account?</span>
-      <a id="loginLink" href="{{ url_for('login', role=selected_role) }}" style="font-weight: 600; margin-left: 0.35rem;">Sign in</a>
+      <a id="loginLink" href="{{ url_for('login', role=selected_role) }}">Sign in</a>
     </div>
   </main>
 </div>

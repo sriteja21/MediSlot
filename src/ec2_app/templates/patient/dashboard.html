@@ -1,42 +1,52 @@
 {% extends "patient/_layout.html" %}
 
-{% block title %}Patient Dashboard | MediSlot{% endblock %}
+{% block title %}Home | MediSlot{% endblock %}
 
 {% block page_content %}
 <section class="patient-screen" data-patient-page="dashboard">
   <header class="page-header">
     <div>
-      <p class="patient-eyebrow">YOUR CARE, ORGANIZED</p>
-      <h1 class="page-title" id="patientDashboardGreeting">Patient dashboard</h1>
-      <p class="page-subtitle">Keep up with upcoming visits and find care when you need it.</p>
+      <h1 class="page-title" id="patientDashboardGreeting">Welcome</h1>
+      <p class="page-subtitle" id="patientDashboardDate"></p>
     </div>
-    <a class="btn btn-teal" href="{{ url_for('patient_doctors') }}">Find a doctor</a>
+    <a class="btn btn-primary" href="{{ url_for('patient_doctors') }}">Book a visit</a>
   </header>
 
+  <a class="callout" id="dashboardOfferCallout" href="{{ url_for('patient_waitlists') }}" hidden>
+    <div>
+      <strong>A seat is being held for you</strong>
+      <span id="dashboardOfferText">Accept it before the hold runs out.</span>
+    </div>
+    <span class="btn btn-primary btn-sm">Review offer</span>
+  </a>
+
   <div class="stats-grid patient-dashboard-stats">
+    <article class="stat-card patient-next-visit" id="nextAppointmentCard">
+      <div class="stat-label">Next visit</div>
+      <div class="patient-next-visit-content" id="nextAppointmentContent">
+        <span class="spinner" aria-label="Loading"></span>
+      </div>
+    </article>
     <article class="stat-card">
       <div class="stat-label">Upcoming visits</div>
       <div class="stat-value" id="upcomingCount">—</div>
-      <div class="stat-sub">Confirmed appointments ahead</div>
-    </article>
-    <article class="stat-card patient-next-visit" id="nextAppointmentCard">
-      <div class="stat-label">Next appointment</div>
-      <div class="patient-next-visit-content" id="nextAppointmentContent">Loading your schedule...</div>
+      <div class="stat-sub" id="completedCount"></div>
     </article>
   </div>
 
-  <section class="patient-home-appointments" aria-labelledby="upcomingAppointmentsTitle">
+  <section aria-labelledby="upcomingAppointmentsTitle">
     <div class="patient-section-heading">
-      <div>
-        <h2 id="upcomingAppointmentsTitle">Upcoming appointments</h2>
-        <p>Your next confirmed visits.</p>
-      </div>
-      <a class="patient-text-link" href="{{ url_for('patient_appointments') }}">All appointments <span aria-hidden="true">&rarr;</span></a>
+      <h2 id="upcomingAppointmentsTitle">Coming up</h2>
+      <a class="patient-text-link" href="{{ url_for('patient_appointments') }}">All appointments &rarr;</a>
     </div>
-    <div id="dashboardAppointmentsLoading" class="patient-loading"><span class="spinner"></span><span>Loading appointments...</span></div>
+    <div id="dashboardAppointmentsLoading" class="patient-loading"><span class="spinner"></span><span>Loading…</span></div>
     <div id="dashboardAppointmentsError" class="patient-inline-error" role="alert" hidden></div>
     <div id="dashboardAppointments" class="patient-appointment-list"></div>
-    <div id="dashboardAppointmentsEmpty" class="patient-empty" hidden>No upcoming appointments. Find a doctor when you’re ready.</div>
+    <div id="dashboardAppointmentsEmpty" class="patient-empty" hidden>
+      <div class="empty-title">Nothing booked yet</div>
+      <p class="empty-desc">Find a doctor and pick a time that suits you.</p>
+      <a class="btn btn-primary" href="{{ url_for('patient_doctors') }}">Book a visit</a>
+    </div>
   </section>
 </section>
 {% endblock %}

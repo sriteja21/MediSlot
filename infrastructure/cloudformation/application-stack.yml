@@ -474,6 +474,9 @@ Resources:
             Fn::ImportValue:
               !Sub "MediSlot-SlotsV2TableName-${Environment}"
           SLOT_MATERIALISER_FUNCTION_NAME: !Sub "MediSlot-SlotMaterialiser-${Environment}"
+          NOTIFICATIONS_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-NotificationsTableName-${Environment}"
       Events:
         DoctorProfileGet:
           Type: Api
@@ -571,6 +574,12 @@ Resources:
             RestApiId: !Ref MediSlotApi
             Path: /doctors/me/refunds
             Method: GET
+        DoctorNotificationsGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /doctors/me/notifications
+            Method: GET
 
   MediSlotBookingDeadLetterQueue:
     Type: AWS::SQS::Queue
@@ -631,6 +640,9 @@ Resources:
       Environment:
         Variables:
           BOOKING_QUEUE_URL: !Ref MediSlotBookingQueue
+          NOTIFICATIONS_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-NotificationsTableName-${Environment}"
       VpcConfig:
         SecurityGroupIds:
           - Fn::ImportValue:
@@ -719,11 +731,12 @@ Resources:
             RestApiId: !Ref MediSlotApi
             Path: /patients/me/appointments/{appointment_id}/refund-preview
             Method: GET
-        LegacyWaitlistOfferCleanup:
-          Type: Schedule
+        PatientNotificationsGet:
+          Type: Api
           Properties:
-            Schedule: rate(1 minute)
-            Enabled: true
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/notifications
+            Method: GET
 
   MediSlotBookingWorkerRole:
     Type: AWS::IAM::Role
@@ -942,6 +955,12 @@ Resources:
             RestApiId: !Ref MediSlotApi
             Path: /patients/me/appointments/{appointment_id}/reschedule
             Method: POST
+        PatientRescheduleStatus:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/reschedules/{reschedule_name}
+            Method: GET
         PatientCancel:
           Type: Api
           Properties:
@@ -1076,6 +1095,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "MediSlot-WaitlistPromoter-${Environment}"
+      ReservedConcurrentExecutions: 1
       CodeUri: ../../src/waitlist_promoter/
       Handler: handler.lambda_handler
       Timeout: 60
@@ -1116,6 +1136,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "MediSlot-WaitlistSweeper-${Environment}"
+      ReservedConcurrentExecutions: 1
       CodeUri: ../../src/waitlist_sweeper/
       Handler: handler.lambda_handler
       Timeout: 60
@@ -1189,7 +1210,9 @@ Resources:
                             !Sub "MediSlot-WaitlistTableArn-${Environment}"
               - Sid: CreateWaitlistOffers
                 Effect: Allow
-                Action: dynamodb:PutItem
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:Query
                 Resource:
                   Fn::ImportValue:
                     !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
@@ -1198,9 +1221,15 @@ Resources:
                 Action:
                   - dynamodb:GetItem
                   - dynamodb:UpdateItem
+                  - dynamodb:Query
                 Resource:
-                  Fn::ImportValue:
-                    !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-SlotsV2TableArn-${Environment}"
               - Sid: PublishWaitlistEvents
                 Effect: Allow
                 Action: events:PutEvents
@@ -1397,7 +1426,7 @@ Resources:
               - ReportBatchItemFailures
 
   # ==========================================================
-  # DAILY SLOT MATERIALISER
+  # RESCHEDULE SAGA
   # ==========================================================
 
   MediSlotRescheduleFunction:
@@ -1452,6 +1481,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "MediSlot-Reminder-${Environment}"
+      ReservedConcurrentExecutions: 1
       CodeUri: ../../src/reminder/
       Handler: handler.lambda_handler
       Timeout: 120
@@ -1477,18 +1507,62 @@ Resources:
           Properties:
             ScheduleExpression: rate(15 minutes)
 
+  MediSlotSlotMaterialiserRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "MediSlot-SlotMaterialiserRole-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
+      Policies:
+        - PolicyName: !Sub "MediSlot-SlotMaterialiser-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReconcileSlots
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                Resource:
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+              - Sid: ReadDatabaseCredentials
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DatabaseCredentialsParameterName}"
+              - Sid: DecryptDatabaseCredentials
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "ssm.${AWS::Region}.${AWS::URLSuffix}"
+
   MediSlotSlotMaterialiserFunction:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "MediSlot-SlotMaterialiser-${Environment}"
+      ReservedConcurrentExecutions: 1
       Description: !Sub "Materializes the rolling MediSlot appointment window (${Environment})."
       CodeUri: ../../src/slot_materialiser/
       Handler: handler.lambda_handler
       Timeout: 900
       MemorySize: 512
-      Role:
-        Fn::ImportValue:
-          !Sub "MediSlot-ApiLambdaRoleArn-${Environment}"
+      Role: !GetAtt MediSlotSlotMaterialiserRole.Arn
       VpcConfig:
         SecurityGroupIds:
           - Fn::ImportValue:

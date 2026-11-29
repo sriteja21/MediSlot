@@ -357,23 +357,53 @@ Resources:
         # Legacy waitlist offer cleanup and slot-hold reconciliation
         # ----------------------------------------------------
 
-        - PolicyName: !Sub "MediSlot-ApiLegacyWaitlistCleanup-${Environment}"
+        # Appointment and reschedule Lambdas check the waitlist before
+        # handing a freed seat to it.
+        - PolicyName: !Sub "MediSlot-ApiWaitlistRead-${Environment}"
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: ManageWaitlistOffers
+              - Sid: ReadWaitlists
                 Effect: Allow
                 Action:
-                  - dynamodb:UpdateItem
                   - dynamodb:Query
                 Resource:
                   - Fn::ImportValue:
-                      !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
+                      !Sub "MediSlot-WaitlistTableArn-${Environment}"
                   - Fn::Sub:
                       - "${TableArn}/index/*"
                       - TableArn:
                           Fn::ImportValue:
-                            !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
+                            !Sub "MediSlot-WaitlistTableArn-${Environment}"
+              - Sid: ReadDoctorNotifications
+                Effect: Allow
+                Action: dynamodb:Query
+                Resource:
+                  Fn::ImportValue:
+                    !Sub "MediSlot-NotificationsTableArn-${Environment}"
+
+        # ----------------------------------------------------
+        # EVENTBRIDGE AND STEP FUNCTIONS
+        # The bus and state machine live in the application stack,
+        # so they are referenced by their deterministic names.
+        # ----------------------------------------------------
+
+        - PolicyName: !Sub "MediSlot-ApiEventsAndSagas-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: PublishDomainEvents
+                Effect: Allow
+                Action: events:PutEvents
+                Resource: !Sub "arn:${AWS::Partition}:events:${Region}:${AWS::AccountId}:event-bus/MediSlot-Events-${Environment}"
+              - Sid: StartRescheduleSaga
+                Effect: Allow
+                Action: states:StartExecution
+                Resource: !Sub "arn:${AWS::Partition}:states:${Region}:${AWS::AccountId}:stateMachine:MediSlot-Reschedule-${Environment}"
+              - Sid: ReadRescheduleSaga
+                Effect: Allow
+                Action: states:DescribeExecution
+                Resource: !Sub "arn:${AWS::Partition}:states:${Region}:${AWS::AccountId}:execution:MediSlot-Reschedule-${Environment}:*"
 
         # ----------------------------------------------------
         # REFRESH TOKENS TABLE
@@ -397,17 +427,6 @@ Resources:
                       - TableArn:
                           Fn::ImportValue:
                             !Sub "MediSlot-RefreshTokensTableArn-${Environment}"
-
-        - PolicyName: !Sub "MediSlot-ApiPublishNotifications-${Environment}"
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Sid: PublishNotifications
-                Effect: Allow
-                Action: sqs:SendMessage
-                Resource:
-                  Fn::ImportValue:
-                    !Sub "MediSlot-NotificationQueueArn-${Environment}"
 
         # ----------------------------------------------------
         # S3 PROFILE PHOTOS
@@ -567,11 +586,25 @@ Resources:
                       - TableArn:
                           Fn::ImportValue:
                             !Sub "MediSlot-SlotsV2TableArn-${Environment}"
-        - PolicyName: !Sub "MediSlot-PatientLegacyWaitlistCleanup-${Environment}"
+        - PolicyName: !Sub "MediSlot-PatientWaitlists-${Environment}"
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: ManageWaitlistOffers
+              - Sid: ManageWaitlistEntries
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                Resource:
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-WaitlistTableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-WaitlistTableArn-${Environment}"
+              - Sid: AcceptWaitlistOffers
                 Effect: Allow
                 Action:
                   - dynamodb:UpdateItem
@@ -584,12 +617,16 @@ Resources:
                       - TableArn:
                           Fn::ImportValue:
                             !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
-              - Sid: PublishPatientNotifications
+              - Sid: PublishPatientEvents
                 Effect: Allow
-                Action: sqs:SendMessage
+                Action: events:PutEvents
+                Resource: !Sub "arn:${AWS::Partition}:events:${Region}:${AWS::AccountId}:event-bus/MediSlot-Events-${Environment}"
+              - Sid: ReadPatientNotifications
+                Effect: Allow
+                Action: dynamodb:Query
                 Resource:
                   Fn::ImportValue:
-                    !Sub "MediSlot-NotificationQueueArn-${Environment}"
+                    !Sub "MediSlot-NotificationsTableArn-${Environment}"
         - PolicyName: !Sub "MediSlot-PatientDoctorPhotos-${Environment}"
           PolicyDocument:
             Version: "2012-10-17"

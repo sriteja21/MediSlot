@@ -6,51 +6,44 @@
 <section class="patient-screen" data-patient-page="payments">
   <header class="page-header">
     <div>
-      <p class="patient-eyebrow">PAYMENT HISTORY</p>
       <h1 class="page-title">Payments</h1>
-      <p class="page-subtitle">Review payment records linked to your appointments.</p>
+      <p class="page-subtitle">You pay at the clinic. MediSlot keeps the record.</p>
     </div>
     <button type="button" class="btn btn-secondary btn-sm" id="refreshPatientPayments">Refresh</button>
   </header>
 
-  <div class="patient-payment-note">Payments marked “Due at clinic” are not charges processed by MediSlot.</div>
-  <div class="patient-filter-bar">
-    <label>Search
-      <input type="search" id="paymentSearch" placeholder="Doctor, appointment or consultation">
-    </label>
+  <div class="stats-grid">
+    <article class="stat-card tone-warning"><div class="stat-label">Due at clinic</div><div class="stat-value" id="paymentTotalDue">—</div></article>
+    <article class="stat-card tone-success"><div class="stat-label">Paid</div><div class="stat-value" id="paymentTotalPaid">—</div></article>
+    <article class="stat-card"><div class="stat-label">Refunds</div><div class="stat-value" id="paymentTotalRefunded">—</div></article>
+  </div>
+
+  <div class="filter-bar">
     <label>Status
-      <select id="paymentStatusFilter">
-        <option value="">All statuses</option>
+      <select id="paymentStatusFilter" class="form-control">
+        <option value="">All</option>
         <option value="INITIATED">Due at clinic</option>
-        <option value="PAID">Paid</option>
-        <option value="REFUNDED">Refunded</option>
-        <option value="FAILED">Failed</option>
+        <option value="SUCCESS">Paid</option>
       </select>
     </label>
-    <label>From
-      <input type="date" id="paymentDateFrom">
-    </label>
-    <label>To
-      <input type="date" id="paymentDateTo">
-    </label>
-    <button type="button" class="btn btn-secondary btn-sm" id="clearPaymentFilters">Clear filters</button>
+    <input type="search" id="paymentSearch" class="form-control filter-search" placeholder="Search doctor or visit" aria-label="Search payments">
+    <input type="hidden" id="paymentDateFrom"><input type="hidden" id="paymentDateTo">
   </div>
   <div id="patientPaymentsError" class="patient-inline-error" role="alert" hidden></div>
-  <div id="patientPaymentsLoading" class="patient-loading"><span class="spinner"></span><span>Loading payment history...</span></div>
+  <div id="patientPaymentsLoading" class="patient-loading"><span class="spinner"></span><span>Loading payments…</span></div>
   <div id="patientPaymentsContainer" class="patient-table-wrap" hidden>
     <table class="table patient-table">
-      <thead><tr><th>Appointment</th><th>Doctor</th><th>Consultation</th><th>Amount</th><th>Status</th><th>Method</th><th>Details</th></tr></thead>
+      <thead><tr><th>Visit date</th><th>Doctor</th><th>Visit</th><th class="num">Amount</th><th>Status</th><th class="actions"><span class="sr-only">Details</span></th></tr></thead>
       <tbody id="patientPaymentsBody"></tbody>
     </table>
   </div>
-  <div id="patientPaymentsEmpty" class="patient-empty" hidden>No payment records match these filters.</div>
+  <div id="patientPaymentsEmpty" class="patient-empty" hidden>No payments match.</div>
 </section>
 
 <dialog class="patient-dialog" id="patientPaymentDetailsDialog" aria-labelledby="patientPaymentDetailsTitle">
   <div class="patient-dialog-header">
     <div>
-      <p class="patient-eyebrow">PAYMENT DETAILS</p>
-      <h2 id="patientPaymentDetailsTitle">Appointment payment</h2>
+      <h2 id="patientPaymentDetailsTitle">Payment</h2>
     </div>
     <button type="button" class="patient-dialog-close" data-close-payment-dialog aria-label="Close dialog">&times;</button>
   </div>

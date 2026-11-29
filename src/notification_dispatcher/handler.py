@@ -1,6 +1,9 @@
-"""SQS consumer that persists and delivers MediSlot email notifications."""
+"""EventBridge -> SQS consumer that sends each email once.
 
-import hashlib
+The Notifications table is the dispatch log: a row is written before sending
+and skipped on redelivery once it is SENT or UNDELIVERABLE.
+"""
+
 import json
 import logging
 import os
@@ -51,73 +54,48 @@ def _ses_client() -> Any:
     return _ses
 
 
-def _notifications_from_record(record: dict[str, Any]):
+def _notifications_from_record(record: dict[str, Any]) -> list[dict[str, Any]]:
     event = json.loads(record.get("body") or "")
     detail_type = str(event.get("detail-type") or "")
     detail = event.get("detail") or {}
-    for recipient in detail.get("recipients", []):
-        yield {
+    if detail_type not in SUBJECTS:
+        raise ValueError(f"Unsupported notification event: {detail_type}")
+    return [
+        {
             "notification_id": f"{detail['event_key']}#{detail_type}#{recipient['user_id']}",
             "event_type": detail_type,
             "recipient_user_id": str(recipient["user_id"]),
             "recipient_email": str(recipient["email"]),
             "subject": f"MediSlot: {SUBJECTS[detail_type]}",
-            "message": f"{detail.get('message', '')}\nDoctor: {detail.get('doctor_name', '')}\nAppointment: {detail.get('appointment_datetime', '')}",
+            "message": (
+                f"{detail.get('message', '')}\n"
+                f"Doctor: {detail.get('doctor_name') or '-'}\n"
+                f"Appointment: {detail.get('appointment_datetime', '')}"
+            ),
         }
-
-
-def _notification_from_record(record: dict[str, Any]) -> dict[str, Any]:
-    try:
-        payload = json.loads(record.get("body") or "")
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise ValueError("Notification queue message is not valid JSON.") from exc
-
-    required = (
-        "notification_id",
-        "event_type",
-        "recipient_user_id",
-        "recipient_email",
-        "subject",
-        "message",
-    )
-    if any(not isinstance(payload.get(key), str) or not payload[key].strip() for key in required):
-        raise ValueError("Notification queue message is missing required fields.")
-    return payload
+        for recipient in detail.get("recipients", [])
+    ]
 
 
 def _persist_pending(notification: dict[str, Any], now: int) -> dict[str, Any]:
+    """Write the dispatch-log row once; return the stored row on redelivery."""
     table = _table()
-    recipient_id = notification["recipient_user_id"]
-    notification_id = notification["notification_id"]
     item = {
-        "recipient_user_id": recipient_id,
-        "notification_id": notification_id,
-        "event_type": notification["event_type"],
-        "message": notification["message"],
-        "recipient_email": notification["recipient_email"],
-        "subject": notification["subject"],
+        **notification,
         "status": "PENDING",
         "retry_count": 0,
-        "retry_shard": f"R#{int(hashlib.sha256(notification_id.encode()).hexdigest()[:8], 16) % 10}",
-        "next_attempt_at": now,
         "created_at": now,
         "expires_at": now + 60 * 60 * 24 * 90,
     }
     try:
-        table.put_item(
-            Item=item,
-            ConditionExpression="attribute_not_exists(recipient_user_id)",
-        )
+        table.put_item(Item=item, ConditionExpression="attribute_not_exists(recipient_user_id)")
         return item
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
             raise
-
     existing = table.get_item(
-        Key={
-            "recipient_user_id": recipient_id,
-            "notification_id": notification_id,
-        },
+        Key={"recipient_user_id": notification["recipient_user_id"],
+             "notification_id": notification["notification_id"]},
         ConsistentRead=True,
     ).get("Item")
     if not existing:
@@ -125,57 +103,24 @@ def _persist_pending(notification: dict[str, Any], now: int) -> dict[str, Any]:
     return existing
 
 
-def _mark_sent(notification: dict[str, Any], sent_at: int) -> None:
+def _set_status(notification: dict[str, Any], status: str, now: int) -> None:
+    updates = {"SENT": "sent_at", "UNDELIVERABLE": "failed_at", "FAILED": "failed_at"}
+    expression = f"SET #status = :status, {updates[status]} = :now"
+    if status == "FAILED":
+        expression += ", retry_count = if_not_exists(retry_count, :zero) + :one"
+    values: dict[str, Any] = {":status": status, ":now": now}
+    if status == "FAILED":
+        values.update({":zero": 0, ":one": 1})
     _table().update_item(
-        Key={
-            "recipient_user_id": notification["recipient_user_id"],
-            "notification_id": notification["notification_id"],
-        },
-        UpdateExpression="SET #status = :sent, sent_at = :sent_at REMOVE retry_shard, next_attempt_at",
+        Key={"recipient_user_id": notification["recipient_user_id"],
+             "notification_id": notification["notification_id"]},
+        UpdateExpression=expression,
         ExpressionAttributeNames={"#status": "status"},
-        ExpressionAttributeValues={":sent": "SENT", ":sent_at": sent_at},
+        ExpressionAttributeValues=values,
     )
 
 
-def _mark_undeliverable(notification: dict[str, Any], now: int) -> None:
-    _table().update_item(
-        Key={
-            "recipient_user_id": notification["recipient_user_id"],
-            "notification_id": notification["notification_id"],
-        },
-        UpdateExpression="SET #status = :u, failed_at = :now REMOVE retry_shard, next_attempt_at",
-        ExpressionAttributeNames={"#status": "status"},
-        ExpressionAttributeValues={":u": "UNDELIVERABLE", ":now": now},
-    )
-
-
-def _mark_failed(notification: dict[str, Any], now: int) -> None:
-    notification_id = notification["notification_id"]
-    shard = int(hashlib.sha256(notification_id.encode()).hexdigest()[:8], 16) % 10
-    _table().update_item(
-        Key={
-            "recipient_user_id": notification["recipient_user_id"],
-            "notification_id": notification_id,
-        },
-        UpdateExpression=(
-            "SET #status = :failed, "
-            "retry_count = if_not_exists(retry_count, :zero) + :one, "
-            "retry_shard = :shard, next_attempt_at = :next_attempt"
-        ),
-        ExpressionAttributeNames={"#status": "status"},
-        ExpressionAttributeValues={
-            ":failed": "FAILED",
-            ":zero": 0,
-            ":one": 1,
-            ":shard": f"R#{shard}",
-            ":next_attempt": now + 60,
-        },
-    )
-
-
-def _deliver(notification: dict[str, Any]) -> None:
-    if notification.get("status") == "SENT":
-        return
+def _send_email(notification: dict[str, Any]) -> None:
     sender = os.environ.get("SES_FROM_EMAIL", "").strip()
     if not sender:
         raise RuntimeError("SES_FROM_EMAIL is not configured.")
@@ -187,52 +132,45 @@ def _deliver(notification: dict[str, Any]) -> None:
             "Body": {"Text": {"Data": notification["message"], "Charset": "UTF-8"}},
         },
     )
-    _mark_sent(notification, int(time.time()))
+
+
+def _dispatch_one(notification: dict[str, Any]) -> bool:
+    """Send one notification; return False when the queue should retry it."""
+    persisted = _persist_pending(notification, int(time.time()))
+    if persisted.get("status") in {"SENT", "UNDELIVERABLE"}:
+        return True
+    try:
+        _send_email(notification)
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "MessageRejected":
+            # SES sandbox: unverified recipient. Retrying can never succeed.
+            _set_status(notification, "UNDELIVERABLE", int(time.time()))
+            logger.warning("Recipient not verified in SES; marked undeliverable.")
+            return True
+        _set_status(notification, "FAILED", int(time.time()))
+        logger.error("Notification delivery failed; queue retry will be used: %s", exc)
+        return False
+    except (BotoCoreError, RuntimeError) as exc:
+        _set_status(notification, "FAILED", int(time.time()))
+        logger.error("Notification delivery failed; queue retry will be used: %s", exc)
+        return False
+    _set_status(notification, "SENT", int(time.time()))
     emit_metric("NotificationsDispatched")
+    return True
 
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, list[dict[str, str]]]:
     failures: list[dict[str, str]] = []
-    records = event.get("Records", [])
-    logger.info("Notification dispatcher received %d queue records.", len(records))
-    for record in records:
+    for record in event.get("Records", []):
         message_id = str(record.get("messageId") or "")
-        record_failed = False
         try:
-            notifications = list(_notifications_from_record(record))
+            # Every recipient is attempted; on redelivery SENT rows are skipped,
+            # so nobody receives a second copy.
+            results = [_dispatch_one(n) for n in _notifications_from_record(record)]
+            ok = all(results)
         except Exception:
-            try:
-                notifications = [_notification_from_record(record)]
-            except Exception as exc:
-                logger.error("Notification dispatcher could not parse a queue record (%s).", type(exc).__name__)
-                if message_id:
-                    failures.append({"itemIdentifier": message_id})
-                continue
-
-        for notification in notifications:
-            try:
-                now = int(time.time())
-                persisted = _persist_pending(notification, now)
-                if persisted.get("status") == "SENT":
-                    continue
-                try:
-                    _deliver({**notification, **persisted})
-                except ClientError as exc:
-                    if exc.response.get("Error", {}).get("Code") == "MessageRejected":
-                        _mark_undeliverable(notification, int(time.time()))
-                        logger.warning("Recipient not verified in SES; marked undeliverable.")
-                    else:
-                        _mark_failed(notification, int(time.time()))
-                        record_failed = True
-                        logger.error("Notification delivery failed; queue retry will be used: %s", exc)
-                except (BotoCoreError, RuntimeError) as exc:
-                    _mark_failed(notification, int(time.time()))
-                    record_failed = True
-                    logger.error("Notification delivery failed; queue retry will be used: %s", exc)
-            except Exception as exc:
-                record_failed = True
-                logger.exception("Notification dispatcher could not process a recipient.")
-
-        if record_failed and message_id:
+            logger.exception("Notification dispatcher could not process a record.")
+            ok = False
+        if not ok and message_id:
             failures.append({"itemIdentifier": message_id})
     return {"batchItemFailures": failures}

@@ -1,0 +1,43 @@
+{% extends "patient/_layout.html" %}
+
+{% block title %}Waitlist | MediSlot{% endblock %}
+
+{% block page_content %}
+<section class="patient-screen" data-patient-page="waitlists">
+  <header class="page-header">
+    <div>
+      <h1 class="page-title">Waitlist</h1>
+      <p class="page-subtitle">If a full time frees up, the first person in line gets the seat held for a few minutes.</p>
+    </div>
+    <button type="button" class="btn btn-secondary btn-sm" id="refreshWaitlists">Refresh</button>
+  </header>
+
+  <div id="waitlistsError" class="patient-inline-error" role="alert" hidden></div>
+  <div id="waitlistsLoading" class="patient-loading"><span class="spinner"></span><span>Loading your waitlists...</span></div>
+
+  <section id="offersSection" hidden aria-labelledby="offersHeading">
+    <div class="patient-section-heading">
+      <h2 id="offersHeading">Held for you</h2>
+      <span>Accept before the timer ends, or it goes to the next person.</span>
+    </div>
+    <div id="offersList" class="patient-offers" aria-live="polite"></div>
+  </section>
+
+  <section aria-labelledby="waitlistsHeading">
+    <div class="patient-section-heading">
+      <h2 id="waitlistsHeading">Waiting for</h2>
+      <span id="waitlistCount"></span>
+    </div>
+    <div id="waitlistsTable" class="patient-table-wrap" hidden>
+      <table class="table patient-table">
+        <thead><tr><th>Time</th><th>Joined</th><th class="actions"><span class="sr-only">Actions</span></th></tr></thead>
+        <tbody id="waitlistsBody"></tbody>
+      </table>
+    </div>
+    <div id="waitlistsEmpty" class="patient-empty" hidden>
+      <div class="empty-title">You are not waiting for any time</div>
+      <p class="empty-desc">On a doctor's page, turn off “Hide full times” and choose <strong>Join waitlist</strong> under a full time.</p>
+    </div>
+  </section>
+</section>
+{% endblock %}

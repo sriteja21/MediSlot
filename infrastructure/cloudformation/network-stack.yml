@@ -434,6 +434,48 @@ Resources:
         - Key: Environment
           Value: !Ref Environment
 
+  # Lambdas in private subnets publish domain events and start the
+  # reschedule saga; without these endpoints those calls time out.
+  MediSlotEventsInterfaceEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: Interface
+      VpcId: !Ref MediSlotVPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.events"
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref MediSlotPrivateSubnet1
+        - !Ref MediSlotPrivateSubnet2
+      SecurityGroupIds:
+        - !Ref MediSlotLambdaEndpointSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub "MediSlot-Events-Endpoint-${Environment}"
+        - Key: Project
+          Value: MediSlot
+        - Key: Environment
+          Value: !Ref Environment
+
+  MediSlotStatesInterfaceEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: Interface
+      VpcId: !Ref MediSlotVPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.states"
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref MediSlotPrivateSubnet1
+        - !Ref MediSlotPrivateSubnet2
+      SecurityGroupIds:
+        - !Ref MediSlotLambdaEndpointSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub "MediSlot-States-Endpoint-${Environment}"
+        - Key: Project
+          Value: MediSlot
+        - Key: Environment
+          Value: !Ref Environment
+
   # ----------------------------------------------------------
   # LAMBDA SECURITY GROUP
   # ----------------------------------------------------------

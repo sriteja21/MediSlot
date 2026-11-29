@@ -1,15 +1,14 @@
 {% extends "patient/_layout.html" %}
 
-{% block title %}Doctor Profile | MediSlot{% endblock %}
+{% block title %}Book a visit | MediSlot{% endblock %}
 
 {% block page_content %}
 <section class="patient-screen" data-patient-page="doctor-profile" data-doctor-id="{{ doctor_id }}">
   <header class="page-header">
     <div>
       <a class="patient-back-link" href="{{ url_for('patient_doctors') }}">&larr; Back to doctors</a>
-      <p class="patient-eyebrow">DOCTOR PROFILE</p>
       <h1 class="page-title" id="doctorProfileTitle">Doctor details</h1>
-      <p class="page-subtitle">Review consultation options and choose an available time.</p>
+      <p class="page-subtitle" id="doctorProfileSubtitle">Choose a visit type and an open time.</p>
     </div>
   </header>
 
@@ -18,32 +17,29 @@
   <section id="doctorProfileContent" class="doctor-profile-content" aria-live="polite"></section>
 
   <section class="patient-booking-section" aria-labelledby="bookingTitle">
-    <div class="patient-section-heading">
-      <div>
-        <h2 id="bookingTitle">Availability by week</h2>
-        <p>Browse available appointments and free seats for the next 30 days.</p>
-      </div>
-    </div>
     <div class="patient-week-controls" aria-label="Availability week">
-      <button class="btn btn-secondary btn-sm" type="button" id="previousAvailabilityWeek">&larr; Earlier</button>
-      <strong id="availabilityWeekLabel"></strong>
-      <button class="btn btn-secondary btn-sm" type="button" id="nextAvailabilityWeek">Later &rarr;</button>
+      <h2 id="bookingTitle" class="section-title">Pick a time</h2>
+      <div class="date-nav">
+        <button class="btn btn-secondary btn-sm" type="button" id="previousAvailabilityWeek" aria-label="Previous week">&larr;</button>
+        <strong id="availabilityWeekLabel" class="date-nav-label"></strong>
+        <button class="btn btn-secondary btn-sm" type="button" id="nextAvailabilityWeek" aria-label="Next week">&rarr;</button>
+      </div>
     </div>
     <div class="patient-slot-filters">
       <label class="patient-search-field patient-slot-type">
-        <span>Consultation type</span>
+        <span>Visit type</span>
         <select class="form-control" id="consultationSelect">
-          <option value="">All consultation types</option>
+          <option value="">All visit types</option>
         </select>
       </label>
       <label class="patient-free-seats-filter">
         <input type="checkbox" id="onlyFreeSeats" checked>
-        <span>Only slots with free seats</span>
+        <span>Hide full times</span>
       </label>
       <div class="patient-booking-selection" aria-live="polite">
         <div>
           <strong id="bookingSelectionTitle">Choose a time</strong>
-          <span id="bookingSelectionText">Select an available slot to continue.</span>
+          <span id="bookingSelectionText">Select an open time below.</span>
         </div>
         <button type="button" class="btn btn-primary" id="bookAppointmentButton" disabled>Book appointment</button>
       </div>
@@ -56,7 +52,7 @@
     <div id="slotLoading" class="patient-loading" hidden><span class="spinner"></span><span>Checking availability...</span></div>
     <div id="slotError" class="patient-inline-error" role="alert" hidden></div>
     <div id="slotResults" class="patient-slot-days" aria-live="polite"></div>
-    <div id="slotEmptyState" class="patient-empty" hidden>No appointments match this week and consultation type. Try another week or turn off the free-seats filter.</div>
+    <div id="slotEmptyState" class="patient-empty" hidden>No open times this week. Try the next week, or show full times to join a waitlist.</div>
   </section>
 </section>
 {% endblock %}

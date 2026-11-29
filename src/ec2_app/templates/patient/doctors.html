@@ -1,21 +1,20 @@
 {% extends "patient/_layout.html" %}
 
-{% block title %}Find Doctors | MediSlot{% endblock %}
+{% block title %}Book a visit | MediSlot{% endblock %}
 
 {% block page_content %}
 <section class="patient-screen" data-patient-page="doctors">
   <header class="page-header">
     <div>
-      <p class="patient-eyebrow">CARE THAT FITS YOUR NEEDS</p>
-      <h1 class="page-title">Find a doctor</h1>
-      <p class="page-subtitle">Find verified doctors by name or hospital, then narrow by specialty and location.</p>
+      <h1 class="page-title">Book a visit</h1>
+      <p class="page-subtitle">Search verified doctors, then pick a time.</p>
     </div>
   </header>
 
   <form id="doctorSearchForm" class="patient-search-form">
     <label class="patient-search-field patient-search-wide">
-      <span>Doctor or hospital name</span>
-      <input class="form-control" id="doctorSearchInput" name="search" type="search" placeholder="e.g. Dr. Rao or Central City" autocomplete="off">
+      <span>Doctor or hospital</span>
+      <input class="form-control" id="doctorSearchInput" name="search" type="search" placeholder="Search by name" autocomplete="off">
     </label>
     <label class="patient-search-field">
       <span>Specialty</span>
@@ -35,15 +34,13 @@
         <option value="">All cities</option>
       </select>
     </label>
-    <button class="btn btn-teal patient-search-button" type="submit">Search</button>
+    <button class="btn btn-primary patient-search-button" type="submit">Search</button>
   </form>
 
   <section class="patient-search-section" aria-labelledby="doctorResultsTitle">
     <div class="patient-section-heading">
-      <div>
-        <h2 id="doctorResultsTitle">Available doctors</h2>
-        <p id="doctorResultCount">Search to see matching doctors.</p>
-      </div>
+      <h2 id="doctorResultsTitle">Doctors</h2>
+      <span id="doctorResultCount"></span>
     </div>
     <div id="doctorSearchError" class="patient-inline-error" role="alert" hidden></div>
     <div id="doctorSearchOptionsError" class="patient-inline-error" role="alert" hidden></div>

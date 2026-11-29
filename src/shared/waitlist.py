@@ -12,6 +12,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from read_api.service import (
+    convert_booked_seat_to_hold,
     convert_held_seat_to_booked,
     get_slot_by_id,
     get_slots_table,
@@ -21,7 +22,7 @@ from read_api.service import (
 )
 from shared.config import get_ssm_parameter
 from shared.database import database_transaction, execute_query
-from shared.notifications import publish_domain_event
+from shared.notifications import publish_appointment_notification, publish_domain_event
 
 logger = logging.getLogger(__name__)
 _dynamodb = None
@@ -95,7 +96,6 @@ def join_waitlist(patient_id: str, slot_id: str) -> tuple[int, dict[str, Any]]:
     if state != "full":
         return 409, {"message": "Waitlists are available only when the slot is full."}
 
-    now = int(time.time())
     joined_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     entry = {
         "slot_ref": slot_id,
@@ -152,28 +152,89 @@ def list_waitlists(patient_id: str) -> dict[str, Any]:
     return {"waitlists": waitlists, "offers": offers}
 
 
+def has_waiters(slot_id: str) -> bool:
+    """Return whether anyone is queued for a slot (one-item lsi_queue read)."""
+    page = waitlist_table().query(
+        IndexName="lsi_queue",
+        KeyConditionExpression=Key("slot_ref").eq(slot_id),
+        Limit=1,
+    )
+    return bool(page.get("Items"))
+
+
+def hand_over_freed_seat(slot: dict[str, Any]) -> None:
+    """Give a freed booked seat to the waitlist, or back to the public.
+
+    With waiters the seat becomes a hold first, so nobody can book it in the
+    gap before the promoter issues the offer.
+    """
+    slot_id = str(slot["slot_id"])
+    if not has_waiters(slot_id):
+        release_slot_seat(slot)
+        return
+    convert_booked_seat_to_hold(slot)
+    try:
+        publish_domain_event(
+            "SlotSeatFreed", {"slot_id": slot_id, "seat_held": True}, source="medislot.waitlist",
+        )
+    except Exception:
+        # Never leave a held seat that no promoter will ever hand on. The seat
+        # is now simply public again, so this is not raised: a retry by the
+        # caller would otherwise free the same seat twice.
+        logger.exception("SlotSeatFreed publish failed; releasing hold on %s.", slot_id)
+        release_slot_seat(slot, held=True)
+
+
+def _live_offer_count(slot_id: str) -> int:
+    offers = query_all_items(
+        waitlist_offer_table(),
+        KeyConditionExpression=Key("slot_ref").eq(slot_id),
+        ConsistentRead=True,
+    )
+    return sum(1 for offer in offers if offer.get("status") == "OPEN" and offer.get("live_shard"))
+
+
+def _patient_contact(patient_id: str) -> dict[str, Any] | None:
+    rows = execute_query(
+        """SELECT u.user_id, u.email FROM patients p JOIN users u ON u.user_id = p.user_id
+           WHERE p.patient_id = %s AND u.is_active = TRUE LIMIT 1""",
+        (patient_id,),
+    )
+    return rows[0] if rows else None
+
+
 def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -> dict[str, Any] | None:
-    if not seat_already_held and not hold_slot_seat(slot):
+    """Offer one held seat to the earliest waiter.
+
+    Idempotent: a held seat already covered by a live offer is never offered
+    twice, so a duplicate SlotSeatFreed event does nothing.
+    """
+    slot_id = str(slot["slot_id"])
+    if seat_already_held:
+        if int(slot.get("held_count") or 0) <= _live_offer_count(slot_id):
+            return None
+    elif not hold_slot_seat(slot):
         return None
 
     queue = query_all_items(
         waitlist_table(),
         IndexName="lsi_queue",
-        KeyConditionExpression=Key("slot_ref").eq(str(slot["slot_id"])),
+        KeyConditionExpression=Key("slot_ref").eq(slot_id),
         ScanIndexForward=True,
     )
     for entry in queue:
         patient_id = str(entry["patient_id"])
-        if int(entry.get("expires_at") or 0) <= int(time.time()):
-            waitlist_table().delete_item(Key={"slot_ref": str(slot["slot_id"]), "patient_id": patient_id})
-            continue
+        entry_key = {"slot_ref": slot_id, "patient_id": patient_id}
         now = int(time.time())
+        contact = _patient_contact(patient_id)
+        if int(entry.get("expires_at") or 0) <= now or not contact:
+            waitlist_table().delete_item(Key=entry_key)
+            continue
         expires_at = now + waitlist_hold_seconds()
-        offer_id = str(uuid.uuid4())
         offer = {
-            "slot_ref": str(slot["slot_id"]),
+            "slot_ref": slot_id,
             "patient_id": patient_id,
-            "offer_id": offer_id,
+            "offer_id": str(uuid.uuid4()),
             "slot_start": str(slot["start_time"]),
             "consultation_type_id": str(slot["consultation_type_id"]),
             "expires_at": expires_at,
@@ -182,28 +243,33 @@ def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -
             "created_at": now,
         }
         try:
-            waitlist_offer_table().put_item(Item=offer, ConditionExpression="attribute_not_exists(slot_ref)")
+            # An earlier, finished offer for the same patient may be replaced;
+            # a live one may not.
+            waitlist_offer_table().put_item(
+                Item=offer,
+                ConditionExpression="attribute_not_exists(slot_ref) OR #status <> :open",
+                ExpressionAttributeNames={"#status": "status"},
+                ExpressionAttributeValues={":open": "OPEN"},
+            )
         except ClientError as exc:
-            code = exc.response.get("Error", {}).get("Code")
-            if code == "ConditionalCheckFailedException":
-                return None
-            raise
+            if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                raise
+            waitlist_table().delete_item(Key=entry_key)
+            continue
 
-        waitlist_table().delete_item(Key={"slot_ref": str(slot["slot_id"]), "patient_id": patient_id})
-        contacts = execute_query(
-            """SELECT u.user_id, u.email FROM patients p JOIN users u ON u.user_id = p.user_id
-               WHERE p.patient_id = %s AND u.is_active = TRUE LIMIT 1""",
-            (patient_id,),
-        )
-        if contacts:
+        waitlist_table().delete_item(Key=entry_key)
+        expires_iso = datetime.fromtimestamp(expires_at, timezone.utc).isoformat()
+        try:
             publish_domain_event("WaitlistOfferIssued", {
-                "event_key": offer_id,
-                "appointment_id": offer_id,
-                "consultation_type_id": str(slot["consultation_type_id"]),
-                "appointment_datetime": str(slot["start_time"]),
-                "message": f"A seat opened up. Accept before {datetime.fromtimestamp(expires_at, timezone.utc).isoformat()}.",
-                "recipients": [{"user_id": str(contacts[0]["user_id"]), "email": str(contacts[0]["email"]), "role": "patient"}],
+                "event_key": offer["offer_id"],
+                "appointment_id": offer["offer_id"],
+                "consultation_type_id": offer["consultation_type_id"],
+                "appointment_datetime": offer["slot_start"],
+                "message": f"A seat opened up. Accept it in MediSlot before {expires_iso}.",
+                "recipients": [{"user_id": str(contact["user_id"]), "email": str(contact["email"]), "role": "patient"}],
             }, source="medislot.waitlist")
+        except Exception:
+            logger.exception("Offer %s was created but its email event failed.", offer["offer_id"])
         return offer
 
     release_slot_seat(slot, held=True)
@@ -231,6 +297,7 @@ def expire_waitlist_offers() -> int:
             if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
                 continue
             raise
+        # The seat stays held; the promoter offers it to the next waiter or releases it.
         publish_domain_event("WaitlistOfferExpired", {
             "slot_id": str(offer["slot_ref"]), "seat_held": True,
         }, source="medislot.waitlist")
@@ -238,72 +305,96 @@ def expire_waitlist_offers() -> int:
     return processed
 
 
+def _restore_offer(offer: dict[str, Any]) -> None:
+    waitlist_offer_table().update_item(
+        Key={"slot_ref": offer["slot_ref"], "patient_id": offer["patient_id"]},
+        UpdateExpression="SET #status = :open, live_shard = :live",
+        ExpressionAttributeNames={"#status": "status"},
+        ExpressionAttributeValues={":open": "OPEN", ":live": "ACTIVE"},
+    )
+
+
 def accept_waitlist_offer(patient_id: str, offer_id: str) -> tuple[int, dict[str, Any]]:
+    now = int(time.time())
     offers = query_all_items(
         waitlist_offer_table(),
         IndexName="gsi_patient_offer",
-        KeyConditionExpression=Key("patient_id").eq(patient_id) & Key("expires_at").gte(int(time.time())),
+        KeyConditionExpression=Key("patient_id").eq(patient_id) & Key("expires_at").gt(now),
     )
-    offer = next((item for item in offers if item.get("offer_id") == offer_id and item.get("status") == "OPEN"), None)
+    offer = next((item for item in offers if item.get("offer_id") == offer_id), None)
     if not offer:
         return 404, {"message": "Active waitlist offer not found."}
-
     slot = get_slot_by_id(str(offer["slot_ref"]))
     if not slot:
         return 409, {"message": "The offered slot is no longer available."}
+
+    # Claim the offer first so the expiry sweeper and a double click cannot race us.
+    try:
+        waitlist_offer_table().update_item(
+            Key={"slot_ref": offer["slot_ref"], "patient_id": patient_id},
+            UpdateExpression="SET #status = :accepted REMOVE live_shard",
+            ConditionExpression="#status = :open AND offer_id = :offer AND expires_at > :now",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={":accepted": "ACCEPTED", ":open": "OPEN", ":offer": offer_id, ":now": now},
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return 409, {"message": "This offer has expired or was already used."}
+        raise
 
     try:
         convert_held_seat_to_booked(slot)
     except Exception:
         logger.exception("Could not convert held seat for offer %s.", offer_id)
+        _restore_offer(offer)
         return 409, {"message": "The offered seat is no longer available."}
 
     appointment_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"waitlist:{offer_id}"))
+    start = datetime.fromisoformat(str(slot["start_time"]).replace("Z", "+00:00")).astimezone(timezone.utc)
     try:
         with database_transaction() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    """INSERT INTO appointments
-                       (appointment_id, patient_id, doctor_id, consultation_type_id, appointment_datetime, appointment_status)
-                       VALUES (%s, %s, %s, %s, %s, 'CONFIRMED')""",
-                    (
-                        appointment_id,
-                        patient_id,
-                        str(slot["doctor_id"]),
-                        str(offer["consultation_type_id"]),
-                        str(slot["start_time"]),
-                    ),
-                )
-                consultation = execute_query(
                     "SELECT fee FROM consultation_types WHERE consultation_type_id = %s LIMIT 1",
                     (offer["consultation_type_id"],),
                 )
-                fee = consultation[0]["fee"] if consultation else 0
-                if fee > 0:
+                consultation = cursor.fetchone()
+                if not consultation:
+                    raise RuntimeError("Consultation type no longer exists.")
+                cursor.execute(
+                    """INSERT INTO appointments
+                       (appointment_id, patient_id, doctor_id, consultation_type_id,
+                        appointment_datetime, appointment_status)
+                       VALUES (%s, %s, %s, %s, %s, 'CONFIRMED')""",
+                    (appointment_id, patient_id, str(slot["doctor_id"]),
+                     str(offer["consultation_type_id"]), start.strftime("%Y-%m-%d %H:%M:%S")),
+                )
+                if consultation["fee"] > 0:
                     cursor.execute(
                         """INSERT INTO payments
                            (payment_id, appointment_id, amount, payment_status, payment_method)
                            VALUES (%s, %s, %s, 'INITIATED', 'PAY_AT_CLINIC')""",
-                        (str(uuid.uuid4()), appointment_id, fee),
+                        (str(uuid.uuid5(uuid.NAMESPACE_URL, f"payment:{offer_id}")),
+                         appointment_id, consultation["fee"]),
                     )
-        waitlist_offer_table().update_item(
-            Key={"slot_ref": offer["slot_ref"], "patient_id": patient_id},
-            UpdateExpression="SET #status = :accepted REMOVE live_shard",
-            ExpressionAttributeNames={"#status": "status"},
-            ExpressionAttributeValues={":accepted": "ACCEPTED"},
-        )
-        publish_domain_event("AppointmentBooked", {
-            "event_key": appointment_id,
-            "appointment_id": appointment_id,
-            "consultation_type_id": str(offer["consultation_type_id"]),
-            "appointment_datetime": str(slot["start_time"]),
-            "message": "Your waitlist offer was accepted.",
-            "recipients": [],
-        })
     except Exception:
         logger.exception("Waitlist offer acceptance failed for %s.", offer_id)
-        release_slot_seat(slot, held=False)
-        hold_slot_seat(slot)
+        # Undo: the seat goes back to held and the offer is live again, so the
+        # sweeper can still pass it on if the patient does not retry.
+        convert_booked_seat_to_hold(slot)
+        _restore_offer(offer)
         return 500, {"message": "Could not accept the waitlist offer. Please retry."}
 
+    try:
+        publish_appointment_notification(
+            appointment_id=appointment_id,
+            event_type="APPOINTMENT_BOOKED",
+            patient_id=patient_id,
+            consultation_type_id=str(offer["consultation_type_id"]),
+            appointment_datetime=start,
+            message="Your waitlist offer was accepted and the appointment is confirmed.",
+            patient_only=True,
+        )
+    except Exception:
+        logger.exception("Offer %s accepted but the booking event failed.", offer_id)
     return 201, {"appointment_id": appointment_id, "status": "CONFIRMED"}

@@ -1,7 +1,9 @@
 import logging
-from datetime import timezone
+import uuid
+from datetime import datetime, timezone
 from typing import Any
 
+from shared.booking import calculate_refund, load_refund_policy
 from shared.database import database_transaction, execute_query, execute_write
 from shared.notifications import publish_appointment_notification
 
@@ -57,37 +59,49 @@ def _send_reminders(event_type: str, column: str, window_sql: str) -> int:
 
 
 def _mark_no_shows() -> int:
+    """Close CONFIRMED appointments that ended without the doctor closing them."""
     rows = execute_query(
-        """SELECT appointment_id, patient_id, consultation_type_id, appointment_datetime
-           FROM appointments
-           WHERE appointment_status = 'CONFIRMED'
-             AND appointment_datetime < UTC_TIMESTAMP(3) - INTERVAL %s MINUTE
-           ORDER BY appointment_datetime LIMIT %s""",
+        """SELECT a.appointment_id, a.patient_id, a.consultation_type_id, a.appointment_datetime,
+                  p.payment_id, COALESCE(p.amount, ct.fee) AS fee_amount
+           FROM appointments a
+           JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
+           LEFT JOIN payments p ON p.appointment_id = a.appointment_id
+           WHERE a.appointment_status = 'CONFIRMED'
+             AND a.appointment_datetime < UTC_TIMESTAMP(3) - INTERVAL %s MINUTE
+           ORDER BY a.appointment_datetime LIMIT %s""",
         (NO_SHOW_GRACE_MINUTES, BATCH_SIZE),
     )
+    policy = load_refund_policy() if rows else None
     changed = 0
     for row in rows:
+        start = row["appointment_datetime"].replace(tzinfo=timezone.utc)
         try:
+            refund = calculate_refund(row["fee_amount"], start, datetime.now(timezone.utc),
+                                      cancellation_by="no_show", policy=policy)
             with database_transaction() as connection:
                 with connection.cursor() as cursor:
                     cursor.execute(
-                        "UPDATE appointments SET appointment_status = 'NO_SHOW' WHERE appointment_id = %s AND appointment_status = 'CONFIRMED'",
+                        "UPDATE appointments SET appointment_status = 'NO_SHOW' "
+                        "WHERE appointment_id = %s AND appointment_status = 'CONFIRMED'",
                         (row["appointment_id"],),
                     )
                     if cursor.rowcount != 1:
-                        continue
-            start = row["appointment_datetime"]
-            if getattr(start, "tzinfo", None) is None:
-                start = start.replace(tzinfo=timezone.utc)
+                        continue  # closed by the doctor meanwhile
+                    if row["payment_id"] and refund["refund_amount"] > 0:
+                        cursor.execute(
+                            "INSERT INTO refunds (refund_id, payment_id, refund_amount, refund_status) "
+                            "VALUES (%s, %s, %s, 'PENDING')",
+                            (str(uuid.uuid4()), row["payment_id"], refund["refund_amount"]),
+                        )
+            changed += 1
             publish_appointment_notification(
                 appointment_id=row["appointment_id"],
                 event_type="NO_SHOW",
                 patient_id=row["patient_id"],
                 consultation_type_id=row["consultation_type_id"],
                 appointment_datetime=start,
-                message="The appointment was marked as a no-show.",
+                message="Your appointment was marked as missed.",
             )
-            changed += 1
         except Exception:
             logger.exception("No-show update failed for %s.", row["appointment_id"])
     return changed

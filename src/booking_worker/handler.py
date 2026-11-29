@@ -406,10 +406,8 @@ def _create_or_recover_appointment(
                     """
                     SELECT a.appointment_id
                     FROM appointments a
-                    JOIN consultation_types ct
-                      ON ct.consultation_type_id = a.consultation_type_id
                     WHERE a.patient_id = %s
-                      AND ct.doctor_id = %s
+                      AND a.doctor_id = %s
                       AND a.appointment_datetime = %s
                       AND a.appointment_status NOT IN (
                           'CANCELLED', 'CANCELLED_BY_PATIENT', 'CANCELLED_BY_DOCTOR'
@@ -431,10 +429,8 @@ def _create_or_recover_appointment(
                     """
                     SELECT COUNT(*) AS active_count
                     FROM appointments a
-                    JOIN consultation_types ct
-                      ON ct.consultation_type_id = a.consultation_type_id
                     WHERE a.patient_id = %s
-                      AND ct.doctor_id = %s
+                      AND a.doctor_id = %s
                       AND a.appointment_status IN ('PENDING', 'CONFIRMED')
                       AND a.appointment_datetime > UTC_TIMESTAMP(3)
                     """,

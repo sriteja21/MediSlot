@@ -233,7 +233,6 @@ Resources:
                 Fn::ImportValue: !Sub "MediSlot-PortalElasticIp-${Environment}"
               ApiBaseUrl:
                 Fn::ImportValue: !Sub "MediSlot-ApiUrl-${Environment}"
-              MaterialiserFunctionName: !Sub "MediSlot-SlotMaterialiser-${Environment}"
       Tags:
         - Key: Name
           Value: !Sub "MediSlot-Portal-Instance-${Environment}"

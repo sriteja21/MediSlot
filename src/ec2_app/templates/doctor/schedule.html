@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}Daily Schedule | MediSlot{% endblock %}
+{% block title %}Schedule | MediSlot{% endblock %}
 
 {% block content %}
 <div class="app-wrapper">
@@ -9,116 +9,41 @@
   <main class="main-content">
     <div class="page-header">
       <div>
-        <h1 class="page-title" id="schedulePageTitle">Daily Clinical Schedule</h1>
-        <p class="page-subtitle">Inspect materialized slots, real-time seat capacities, and patient bookings</p>
+        <h1 class="page-title">Schedule</h1>
+        <p class="page-subtitle" id="scheduleDateTitle"></p>
       </div>
-      <div style="display: flex; gap: 0.75rem; align-items: center;">
-        <div class="segment-control" role="tablist" aria-label="Schedule view toggle">
-          <button type="button" class="btn btn-sm btn-teal active" id="todayViewBtn" onclick="setScheduleMode('today')">Today</button>
-          <button type="button" class="btn btn-sm btn-secondary" id="weekViewBtn" onclick="setScheduleMode('week')">Week</button>
-        </div>
-        <button type="button" class="btn btn-secondary btn-sm" onclick="reloadSchedule()">
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-          </svg>
-          Refresh Schedule
-        </button>
+      <div class="segment-control" role="group" aria-label="Schedule range">
+        <button type="button" class="btn btn-sm active" id="todayViewBtn" aria-pressed="true">Day</button>
+        <button type="button" class="btn btn-sm" id="weekViewBtn" aria-pressed="false">Week</button>
       </div>
     </div>
 
-    <!-- Alert Banner -->
-    <div id="scheduleAlert" style="display: none; margin-bottom: 1.5rem;">
-      <div id="scheduleAlertContent" class="alert">
-        <span id="scheduleAlertText"></span>
-        <button type="button" class="alert-close" onclick="document.getElementById('scheduleAlert').style.display='none'">&times;</button>
+    <div id="scheduleAlert" class="page-alert" hidden></div>
+
+    <div class="schedule-toolbar">
+      <div class="date-nav">
+        <button type="button" class="btn btn-secondary btn-sm" id="previousDate" aria-label="Previous">&larr;</button>
+        <input type="date" id="scheduleDatePicker" class="form-control" aria-label="Date">
+        <button type="button" class="btn btn-secondary btn-sm" id="nextDate" aria-label="Next">&rarr;</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="jumpToday">Today</button>
+      </div>
+      <div class="schedule-metrics" aria-live="polite">
+        <span><strong id="metricPatients">—</strong> patients</span>
+        <span><strong id="metricOpenSeats">—</strong> open seats</span>
+        <span><strong id="metricClosed">—</strong> closed slots</span>
+      </div>
+      <div class="segment-control" role="group" aria-label="Show slots">
+        <button type="button" class="btn btn-sm active" data-slot-filter="" aria-pressed="true">All</button>
+        <button type="button" class="btn btn-sm" data-slot-filter="booked" aria-pressed="false">Booked</button>
+        <button type="button" class="btn btn-sm" data-slot-filter="open" aria-pressed="false">Open</button>
       </div>
     </div>
 
-    <!-- Schedule Controls Bar -->
-    <div class="card" style="margin-bottom: 1.75rem; padding: 1.25rem 1.5rem;">
-      <div class="schedule-controls">
-        <div class="date-nav">
-          <button type="button" class="btn btn-secondary btn-sm" onclick="changeDateOffset(-1)" title="Previous Day">
-            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
-            </svg>
-          </button>
-
-          <input
-            type="date"
-            id="scheduleDatePicker"
-            class="form-control"
-            style="width: 190px; padding: 0.5rem 0.85rem; font-weight: 600;"
-            onchange="handleDateChanged()"
-          >
-
-          <button type="button" class="btn btn-secondary btn-sm" onclick="changeDateOffset(1)" title="Next Day">
-            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
-            </svg>
-          </button>
-
-          <button type="button" class="btn btn-teal btn-sm" onclick="setDateToToday()" style="margin-left: 0.5rem;">
-            Today
-          </button>
-        </div>
-
-        <!-- Summary Metrics for the Selected Day -->
-        <div class="schedule-metrics">
-          <div>Total Slots: <strong id="metricTotalSlots" style="color: #fff;">—</strong></div>
-          <div>Available: <strong id="metricOpenSlots" style="color: var(--accent-secondary);">—</strong></div>
-          <div>Booked: <strong id="metricBookedSlots" style="color: var(--warning);">—</strong></div>
-          <div>Inactive: <strong id="metricBlockedSlots" style="color: var(--text-dim);">—</strong></div>
-        </div>
-        <div class="schedule-filter-bar" aria-label="Filter schedule slots">
-          <label>
-            <span>Find consultation</span>
-            <input type="search" id="scheduleConsultationSearch" class="form-control" placeholder="Search type">
-          </label>
-          <label>
-            <span>Slot status</span>
-            <select id="scheduleStatusFilter" class="form-control">
-              <option value="">All statuses</option>
-              <option value="available">Available</option>
-              <option value="booked">Booked or full</option>
-              <option value="inactive">Inactive or blackout</option>
-            </select>
-          </label>
-          <button type="button" class="btn btn-secondary btn-sm" id="clearScheduleFilters">Clear filters</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Schedule Slots Container -->
-    <div class="card">
-      <div class="card-header">
-        <div>
-          <h2 class="card-title" id="scheduleDateTitle">Schedule Timeline</h2>
-          <p class="card-desc" id="scheduleDateDesc">Slot capacities and bookings for the selected clinical day</p>
-        </div>
-      </div>
-
-      <div id="scheduleLoading" class="loading-container">
-        <div class="spinner spinner-lg"></div>
-        <p>Loading slots for selected date...</p>
-      </div>
-
-      <div id="scheduleGridContainer" class="slots-grid" style="display: none;">
-        <!-- Populated via JS -->
-      </div>
-
-      <div id="scheduleEmptyState" class="empty-state" style="display: none;">
-        <svg class="empty-icon" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-          <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
-          <line x1="16" y1="2" x2="16" y2="6"></line>
-          <line x1="8" y1="2" x2="8" y2="6"></line>
-          <line x1="3" y1="10" x2="21" y2="10"></line>
-        </svg>
-        <div class="empty-title">No Slots Found For This Date</div>
-        <p class="empty-desc" id="emptyStateHelpText">
-          Slots may not have been materialized yet for this date, or the day is outside your weekly availability patterns or marked as a blackout date.
-        </p>
-      </div>
+    <div id="scheduleLoading" class="loading-container"><div class="spinner spinner-lg"></div></div>
+    <div id="scheduleAgenda" class="agenda" hidden></div>
+    <div id="scheduleEmptyState" class="empty-state" hidden>
+      <div class="empty-title" id="emptyStateTitle">No slots on this day</div>
+      <p class="empty-desc" id="emptyStateHelpText">This day is outside your <a href="{{ url_for('doctor_availability') }}">weekly hours</a> or is a day off.</p>
     </div>
   </main>
 </div>
@@ -127,356 +52,259 @@
 {% block scripts %}
 <script>
   const DOCTOR_TIMEZONE = {{ doctor_timezone|tojson }};
+  const esc = MediSlotText.escape;
   let currentDate = '';
-  let currentMode = 'today';
+  let currentMode = 'day';
+  let slotFilter = '';
 
   document.addEventListener('DOMContentLoaded', () => {
-    const today = getDoctorToday();
-    currentDate = today;
-    document.getElementById('scheduleDatePicker').value = today;
-    document.getElementById('scheduleConsultationSearch').addEventListener('input', debounceScheduleReload);
-    document.getElementById('scheduleStatusFilter').addEventListener('change', reloadSchedule);
-    document.getElementById('clearScheduleFilters').addEventListener('click', () => {
-      document.getElementById('scheduleConsultationSearch').value = '';
-      document.getElementById('scheduleStatusFilter').value = '';
-      loadSchedule(currentDate);
-    });
-    updateViewToggle();
-    loadSchedule(today);
+    currentDate = getDoctorToday();
+    const picker = document.getElementById('scheduleDatePicker');
+    picker.value = currentDate;
+    picker.addEventListener('change', () => { if (picker.value) { currentDate = picker.value; loadSchedule(); } });
+    document.getElementById('previousDate').addEventListener('click', () => shiftDate(currentMode === 'week' ? -7 : -1));
+    document.getElementById('nextDate').addEventListener('click', () => shiftDate(currentMode === 'week' ? 7 : 1));
+    document.getElementById('jumpToday').addEventListener('click', () => { currentDate = getDoctorToday(); picker.value = currentDate; loadSchedule(); });
+    document.getElementById('todayViewBtn').addEventListener('click', () => setMode('day'));
+    document.getElementById('weekViewBtn').addEventListener('click', () => setMode('week'));
+    document.querySelectorAll('[data-slot-filter]').forEach(button => button.addEventListener('click', () => {
+      slotFilter = button.dataset.slotFilter;
+      pressOnly(button, '[data-slot-filter]');
+      loadSchedule();
+    }));
+    loadSchedule();
   });
 
-  let scheduleFilterTimer = null;
-  function debounceScheduleReload() {
-    window.clearTimeout(scheduleFilterTimer);
-    scheduleFilterTimer = window.setTimeout(() => loadSchedule(currentDate), 250);
+  function pressOnly(button, selector) {
+    document.querySelectorAll(selector).forEach(other => {
+      other.classList.toggle('active', other === button);
+      other.setAttribute('aria-pressed', String(other === button));
+    });
   }
 
-  function updateViewToggle() {
-    const todayBtn = document.getElementById('todayViewBtn');
-    const weekBtn = document.getElementById('weekViewBtn');
-    const pageTitle = document.getElementById('schedulePageTitle');
-    const isToday = currentMode === 'today';
-
-    todayBtn.classList.toggle('btn-teal', isToday);
-    todayBtn.classList.toggle('btn-secondary', !isToday);
-    weekBtn.classList.toggle('btn-teal', !isToday);
-    weekBtn.classList.toggle('btn-secondary', isToday);
-    pageTitle.textContent = isToday ? 'Daily Clinical Schedule' : 'Weekly Clinical Schedule';
-  }
-
-  function setScheduleMode(mode) {
+  function setMode(mode) {
     currentMode = mode;
-    updateViewToggle();
-    if (currentDate) {
-      loadSchedule(currentDate);
-    }
-  }
-
-  function showAlert(msg, type = 'success') {
-    const banner = document.getElementById('scheduleAlert');
-    const content = document.getElementById('scheduleAlertContent');
-    const text = document.getElementById('scheduleAlertText');
-
-    content.className = `alert alert-${type}`;
-    text.textContent = msg;
-    banner.style.display = 'block';
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  }
-
-  function setDateToToday() {
-    const today = getDoctorToday();
-    currentDate = today;
-    document.getElementById('scheduleDatePicker').value = today;
-    loadSchedule(today);
+    pressOnly(document.getElementById(mode === 'day' ? 'todayViewBtn' : 'weekViewBtn'), '#todayViewBtn, #weekViewBtn');
+    loadSchedule();
   }
 
   function getDoctorToday() {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: DOCTOR_TIMEZONE,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).formatToParts(new Date());
-    const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
-    return `${values.year}-${values.month}-${values.day}`;
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+      timeZone: DOCTOR_TIMEZONE, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(new Date()).map(part => [part.type, part.value]));
+    return `${parts.year}-${parts.month}-${parts.day}`;
   }
 
-  function changeDateOffset(offsetDays) {
-    const picker = document.getElementById('scheduleDatePicker');
-    const parts = picker.value.split('-');
-    const cur = new Date(parts[0], parts[1] - 1, parts[2]);
-    cur.setDate(cur.getDate() + offsetDays);
-
-    const year = cur.getFullYear();
-    const month = String(cur.getMonth() + 1).padStart(2, '0');
-    const day = String(cur.getDate()).padStart(2, '0');
-    const newDateStr = `${year}-${month}-${day}`;
-
-    picker.value = newDateStr;
-    currentDate = newDateStr;
-    loadSchedule(newDateStr);
+  function addDays(dateKey, days) {
+    const date = new Date(`${dateKey}T12:00:00Z`);
+    date.setUTCDate(date.getUTCDate() + days);
+    return date.toISOString().slice(0, 10);
   }
 
-  function handleDateChanged() {
-    const val = document.getElementById('scheduleDatePicker').value;
-    if (val) {
-      currentDate = val;
-      loadSchedule(val);
+  function shiftDate(days) {
+    currentDate = addDays(currentDate, days);
+    document.getElementById('scheduleDatePicker').value = currentDate;
+    loadSchedule();
+  }
+
+  function dayLabel(dateKey, options = { weekday: 'long', month: 'long', day: 'numeric' }) {
+    return new Date(`${dateKey}T12:00:00Z`).toLocaleDateString(undefined, { timeZone: 'UTC', ...options });
+  }
+
+  function showAlert(message, type = 'success') {
+    MediSlotPageAlert.show('scheduleAlert', message, type);
+  }
+
+  async function fetchDay(dateKey) {
+    const response = await fetch(`/api/slots?date=${encodeURIComponent(dateKey)}`);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || data.message || 'Could not load the schedule.');
+    return { dateKey, slots: data.slots || [], appointments: data.appointments || [] };
+  }
+
+  async function loadSchedule() {
+    const loading = document.getElementById('scheduleLoading');
+    const agenda = document.getElementById('scheduleAgenda');
+    const empty = document.getElementById('scheduleEmptyState');
+    loading.hidden = false;
+    agenda.hidden = true;
+    empty.hidden = true;
+
+    let days;
+    if (currentMode === 'week') {
+      // Week starts on Monday.
+      const weekday = (new Date(`${currentDate}T12:00:00Z`).getUTCDay() + 6) % 7;
+      const monday = addDays(currentDate, -weekday);
+      days = Array.from({ length: 7 }, (_, index) => addDays(monday, index));
+      document.getElementById('scheduleDateTitle').textContent =
+        `${dayLabel(days[0], { month: 'short', day: 'numeric' })} – ${dayLabel(days[6], { month: 'short', day: 'numeric', year: 'numeric' })}`;
+    } else {
+      days = [currentDate];
+      document.getElementById('scheduleDateTitle').textContent =
+        currentDate === getDoctorToday() ? `Today, ${dayLabel(currentDate)}` : dayLabel(currentDate);
+    }
+
+    try {
+      const [results, typeNames] = await Promise.all([
+        Promise.all(days.map(fetchDay)),
+        MediSlotDoctor.typeNames(),
+      ]);
+      renderAgenda(results, typeNames);
+    } catch (error) {
+      showAlert(error.message, 'danger');
+      ['metricPatients', 'metricOpenSeats', 'metricClosed'].forEach(id => { document.getElementById(id).textContent = '—'; });
+    } finally {
+      loading.hidden = true;
     }
   }
 
-  function reloadSchedule() {
-    loadSchedule(currentDate);
+  function slotState(slot) {
+    if (slot.is_active === false || slot.is_blocked) return 'closed';
+    return Number(slot.booked_count || 0) > 0 ? 'booked' : 'open';
+  }
+
+  function renderAgenda(days, typeNames) {
+    const agenda = document.getElementById('scheduleAgenda');
+    const empty = document.getElementById('scheduleEmptyState');
+    agenda.innerHTML = '';
+    let patients = 0;
+    let openSeats = 0;
+    let closed = 0;
+    let shown = 0;
+    const now = Date.now();
+
+    days.forEach(({ dateKey, slots, appointments }) => {
+      const bySlot = new Map();
+      appointments.forEach(appt => {
+        if (!bySlot.has(appt.slot_id)) bySlot.set(appt.slot_id, []);
+        bySlot.get(appt.slot_id).push(appt);
+      });
+
+      const rows = [];
+      slots.slice().sort((a, b) => String(a.start_time).localeCompare(String(b.start_time))).forEach(slot => {
+        const state = slotState(slot);
+        const visits = (bySlot.get(slot.slot_id) || []).filter(appt => !String(appt.status || '').startsWith('CANCELLED'));
+        patients += visits.length;
+        if (state === 'closed') closed += 1; else openSeats += Math.max(0, Number(slot.free_seats || 0));
+        if (slotFilter && slotFilter !== state) return;
+        rows.push(renderSlotRow(slot, state, visits, typeNames, now));
+      });
+      if (!rows.length) return;
+
+      const day = document.createElement('section');
+      day.className = 'agenda-day';
+      if (currentMode === 'week') {
+        const heading = document.createElement('div');
+        heading.className = 'agenda-day-heading';
+        heading.textContent = dayLabel(dateKey);
+        day.appendChild(heading);
+      }
+      rows.forEach(row => day.appendChild(row));
+      agenda.appendChild(day);
+      shown += rows.length;
+    });
+
+    document.getElementById('metricPatients').textContent = patients;
+    document.getElementById('metricOpenSeats').textContent = openSeats;
+    document.getElementById('metricClosed').textContent = closed;
+
+    agenda.hidden = shown === 0;
+    empty.hidden = shown > 0;
+    const hasAnySlots = days.some(day => day.slots.length);
+    document.getElementById('emptyStateTitle').textContent = hasAnySlots
+      ? 'Nothing matches this filter'
+      : currentMode === 'week' ? 'No slots this week' : 'No slots on this day';
+    document.getElementById('emptyStateHelpText').innerHTML = hasAnySlots
+      ? 'Choose “All” to see every slot.'
+      : 'This is outside your <a href="/doctor/availability">weekly hours</a> or a day off.';
+  }
+
+  function renderSlotRow(slot, state, visits, typeNames, now) {
+    const started = new Date(MediSlotTime.normalize(slot.start_time)).getTime() <= now;
+    const row = document.createElement('article');
+    row.className = `agenda-row${state === 'closed' ? ' is-inactive' : ''}${started ? ' is-past' : ''}`;
+    const capacity = Math.max(1, Number(slot.capacity || 1));
+    const booked = Number(slot.booked_count || 0);
+    const held = Number(slot.held_count || 0);
+    const closedReason = {
+      BLACKOUT: 'Day off',
+      BOOKED_OVERLAP: 'Overlaps a booking',
+      AVAILABILITY_CHANGED: 'No longer in weekly hours',
+    }[String(slot.inactive_reason || '').toUpperCase()] || 'Closed';
+
+    const patientsHtml = visits.map(appt => {
+      let actions = '';
+      if (appt.status === 'CONFIRMED') {
+        actions = started
+          ? `<span class="btn-group">
+               <button type="button" class="btn btn-primary btn-sm" data-close="${esc(appt.id)}" data-action="complete">Completed</button>
+               <button type="button" class="btn btn-secondary btn-sm" data-close="${esc(appt.id)}" data-action="no-show">Missed</button>
+             </span>`
+          : `<button type="button" class="btn btn-outline-danger btn-sm" data-cancel="${esc(appt.id)}">Cancel</button>`;
+      }
+      return `
+        <div class="agenda-patient">
+          <span class="agenda-patient-name">${esc(appt.patient_name || 'Patient')} ${appt.status === 'CONFIRMED' ? '' : MediSlotStatus.badgeHtml('APPOINTMENT', appt.status)}</span>
+          ${actions}
+        </div>`;
+    }).join('');
+
+    const pct = Math.min(100, Math.round(((booked + held) / capacity) * 100));
+    row.innerHTML = `
+      <div class="agenda-time">${esc(MediSlotTime.formatScheduleTime(slot.start_time, DOCTOR_TIMEZONE))}
+        <small>to ${esc(MediSlotTime.formatScheduleTime(slot.end_time, DOCTOR_TIMEZONE))}</small>
+      </div>
+      <div>
+        <div class="agenda-type">${esc(typeNames.get(String(slot.consultation_type_id)) || 'Consultation')}</div>
+        ${state === 'closed'
+          ? `<div class="agenda-empty">${esc(closedReason)}</div>`
+          : visits.length
+            ? `<div class="agenda-patients">${patientsHtml}</div>`
+            : `<div class="agenda-empty">${started ? 'No booking' : 'Open for booking'}</div>`}
+      </div>
+      <div class="agenda-capacity">
+        ${state === 'closed' ? '<span class="badge badge-blocked">Closed</span>' : `
+          <div class="capacity-meter${pct >= 100 ? ' is-full' : ''}" aria-hidden="true"><span style="width:${pct}%"></span></div>
+          <span class="capacity-text">${booked} of ${capacity} booked${held ? ` · ${held} held` : ''}</span>`}
+      </div>`;
+
+    row.querySelectorAll('[data-cancel]').forEach(button =>
+      button.addEventListener('click', () => cancelDoctorAppointment(button.dataset.cancel)));
+    row.querySelectorAll('[data-close]').forEach(button =>
+      button.addEventListener('click', () => closeDoctorAppointment(button.dataset.close, button.dataset.action)));
+    return row;
+  }
+
+  async function postAction(url) {
+    const response = await fetch(url, { method: 'POST' });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || result.message || 'The request failed.');
+    return result;
   }
 
   async function cancelDoctorAppointment(appointmentId) {
-    if (!window.confirm('Cancel this appointment? Doctor cancellations receive a 100% refund ledger entry. No payment is processed by MediSlot.')) {
-      return;
-    }
+    if (!window.confirm('Cancel this appointment? The patient is notified and gets a full refund.')) return;
     try {
-      const response = await fetch(
-        `/api/doctor/appointments/${encodeURIComponent(appointmentId)}/cancel`,
-        { method: 'POST' },
-      );
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error || result.message || `Request failed (${response.status})`);
-      showAlert(`Appointment cancelled. Refund ledger: ${MediSlotMoney.formatINR(result.refund_amount)}.`, 'success');
-      await loadSchedule(currentDate);
+      const result = await postAction(`/api/doctor/appointments/${encodeURIComponent(appointmentId)}/cancel`);
+      showAlert(`Appointment cancelled. Refund recorded: ${MediSlotMoney.formatINR(result.refund_amount, 0)}.`);
+      loadSchedule();
     } catch (error) {
-      showAlert(error.message || 'Could not cancel this appointment.', 'danger');
+      showAlert(error.message, 'danger');
     }
   }
 
-  async function loadSchedule(dateStr) {
-    const loading = document.getElementById('scheduleLoading');
-    const grid = document.getElementById('scheduleGridContainer');
-    const emptyState = document.getElementById('scheduleEmptyState');
-
-    loading.style.display = 'flex';
-    grid.style.display = 'none';
-    emptyState.style.display = 'none';
-
+  async function closeDoctorAppointment(appointmentId, action) {
+    const question = action === 'complete'
+      ? 'Mark this visit as completed? The clinic payment is recorded as received.'
+      : 'Mark this patient as missed?';
+    if (!window.confirm(question)) return;
     try {
-      const dateParts = dateStr.split('-');
-      const selectedDate = new Date(`${dateStr}T12:00:00Z`);
-      const formatted = selectedDate.toLocaleDateString(undefined, { timeZone: 'UTC', weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
-      document.getElementById('scheduleDateTitle').textContent = currentMode === 'week'
-        ? `Week of ${formatted}`
-        : `Schedule for ${formatted}`;
-    } catch (e) {
-      document.getElementById('scheduleDateTitle').textContent = currentMode === 'week' ? `Week of ${dateStr}` : `Schedule for ${dateStr}`;
+      await postAction(`/api/doctor/appointments/${encodeURIComponent(appointmentId)}/${action}`);
+      showAlert(action === 'complete' ? 'Visit marked as completed.' : 'Visit marked as missed.');
+      loadSchedule();
+    } catch (error) {
+      showAlert(error.message, 'danger');
     }
-
-    try {
-      let allSlots = [];
-      let allAppointments = [];
-
-      if (currentMode === 'week') {
-        const start = new Date(`${dateStr}T12:00:00Z`);
-        start.setDate(start.getDate() - start.getDay());
-        for (let i = 0; i < 7; i++) {
-          const iter = new Date(start);
-          iter.setDate(start.getDate() + i);
-          const year = iter.getFullYear();
-          const month = String(iter.getMonth() + 1).padStart(2, '0');
-          const day = String(iter.getDate()).padStart(2, '0');
-          const dateKey = `${year}-${month}-${day}`;
-          const resp = await fetch(`/api/slots?date=${encodeURIComponent(dateKey)}`);
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-          const data = await resp.json();
-          const slots = Array.isArray(data) ? data : (data.slots || []);
-          const appointments = data.appointments || [];
-          allSlots.push(...slots);
-          allAppointments.push(...appointments);
-        }
-      } else {
-        const resp = await fetch(`/api/slots?date=${encodeURIComponent(dateStr)}`);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const data = await resp.json();
-        allSlots = Array.isArray(data) ? data : (data.slots || []);
-        allAppointments = data.appointments || [];
-      }
-
-      const appointmentsBySlot = new Map();
-      allAppointments.forEach(appointment => {
-        const key = String(appointment.slot_id || '');
-        if (!appointmentsBySlot.has(key)) appointmentsBySlot.set(key, []);
-        appointmentsBySlot.get(key).push(appointment);
-      });
-
-      const consultationSearch = document.getElementById('scheduleConsultationSearch').value.trim().toLowerCase();
-      const statusFilter = document.getElementById('scheduleStatusFilter').value;
-      const filteredSlots = allSlots.filter(slot => {
-        const status = !slot.is_active || slot.is_blocked
-          ? 'inactive'
-          : Number(slot.free_seats) <= 0 || Number(slot.booked_count || 0) > 0
-            ? 'booked'
-            : 'available';
-        return (!consultationSearch || String(slot.consultation_type_name || '').toLowerCase().includes(consultationSearch))
-          && (!statusFilter || status === statusFilter);
-      });
-
-      loading.style.display = 'none';
-
-      let totalCount = allSlots.length;
-      let openCount = 0;
-      let partialCount = 0;
-      let fullCount = 0;
-      let inactiveCount = 0;
-
-      if (totalCount === 0) {
-        document.getElementById('metricTotalSlots').textContent = '0';
-        document.getElementById('metricOpenSlots').textContent = '0';
-        document.getElementById('metricBookedSlots').textContent = '0';
-        document.getElementById('metricBlockedSlots').textContent = '0';
-        document.getElementById('emptyStateHelpText').textContent =
-          'Slots may not have been materialized yet for this date, or the day is outside your weekly availability patterns or marked as a blackout date.';
-        emptyState.style.display = 'block';
-        grid.style.display = 'none';
-        return;
-      }
-
-      grid.innerHTML = '';
-      allSlots.forEach(slot => {
-        const capacity = parseInt(slot.capacity || 1);
-        const booked = parseInt(slot.booked_count || 0);
-        const isBlocked = Boolean(slot.is_blocked);
-        const isActive = slot.is_active !== false;
-
-        let statusClass = 'open';
-        let statusBadgeClass = 'badge-open';
-        let statusLabel = 'Open';
-
-        if (!isActive || isBlocked) {
-          statusClass = 'blocked';
-          statusBadgeClass = 'badge-blocked';
-          statusLabel = {
-            BLACKOUT: 'Blackout',
-            BOOKED_OVERLAP: 'Booked conflict',
-            AVAILABILITY_CHANGED: 'Inactive',
-          }[slot.inactive_reason] || (isBlocked ? 'Blocked' : 'Inactive');
-          inactiveCount++;
-        } else if (Number(slot.free_seats) <= 0) {
-          statusClass = 'full';
-          statusBadgeClass = 'badge-full';
-          statusLabel = 'Full';
-          fullCount++;
-        } else if (booked > 0) {
-          statusClass = 'partial';
-          statusBadgeClass = 'badge-partial';
-          statusLabel = 'Partial';
-          partialCount++;
-        } else {
-          statusClass = 'open';
-          statusBadgeClass = 'badge-open';
-          statusLabel = 'Open';
-          openCount++;
-        }
-
-        const pct = Math.min(100, Math.round((booked / capacity) * 100));
-        const startTimeStr = formatIsoTime(slot.start_time);
-        const endTimeStr = formatIsoTime(slot.end_time);
-        const slotId = String(slot.slot_id || slot.slotId || '');
-        const slotAppointments = appointmentsBySlot.get(slotId) || [];
-        const appointmentDetails = slotAppointments.length
-          ? slotAppointments.map(appointment => `
-              <article class="slot-appointment">
-                <strong>${escapeHtml(appointment.patient_name || `Patient ${appointment.patient_id || ''}`)}</strong>
-                <span>${escapeHtml(appointment.status || 'Booked')} · ${escapeHtml(appointment.id || '')}</span>
-                <span>Fee: ${MediSlotMoney.formatINR(appointment.fee_amount || 0)}</span>
-                ${appointment.status === 'CONFIRMED'
-                  ? `<button type="button" class="btn btn-secondary btn-sm" data-cancel-appointment="${escapeHtml(appointment.id)}">Cancel appointment</button>`
-                  : ''}
-              </article>
-            `).join('')
-          : `<p class="slot-vacancy">No bookings. ${slot.free_seats ?? 0} seat${slot.free_seats === 1 ? '' : 's'} available.</p>`;
-
-        const card = document.createElement('div');
-        card.className = `slot-card status-${statusClass}`;
-        card.innerHTML = `
-          <details class="slot-expander">
-            <summary>
-              <div class="slot-summary-line">
-                <span class="slot-time">${startTimeStr} – ${endTimeStr}</span>
-                <span class="badge ${statusBadgeClass}">${statusLabel}</span>
-              </div>
-              <div class="slot-type">${escapeHtml(slot.consultation_type_name || 'Consultation')}</div>
-              <div class="slot-booking-count">
-                <span>Capacity</span>
-                <span><strong>${booked}</strong> / ${capacity} booked</span>
-              </div>
-              <div class="slot-capacity-bar">
-                <div class="slot-capacity-fill fill-${statusClass}" style="width: ${pct}%;"></div>
-              </div>
-            </summary>
-            <div class="slot-expanded">
-              <div class="slot-expanded-id">Slot ${escapeHtml(slotId)}</div>
-              <h3>Appointments</h3>
-              ${appointmentDetails}
-            </div>
-          </details>
-        `;
-        card.querySelectorAll('[data-cancel-appointment]').forEach(button => {
-          button.addEventListener('click', event => {
-            event.preventDefault();
-            event.stopPropagation();
-            cancelDoctorAppointment(button.dataset.cancelAppointment);
-          });
-        });
-        grid.appendChild(card);
-      });
-
-      document.getElementById('metricTotalSlots').textContent = totalCount;
-      document.getElementById('metricOpenSlots').textContent = openCount;
-      document.getElementById('metricBookedSlots').textContent = (partialCount + fullCount);
-      document.getElementById('metricBlockedSlots').textContent = inactiveCount;
-
-      grid.querySelectorAll('.slot-card').forEach(card => {
-        const slotSummary = card.querySelector('.slot-expander summary');
-        const text = slotSummary?.textContent?.toLowerCase() || '';
-        const status = card.classList.contains('status-blocked')
-          ? 'inactive'
-          : card.classList.contains('status-full') || card.classList.contains('status-partial')
-            ? 'booked'
-            : 'available';
-        card.hidden = (consultationSearch && !text.includes(consultationSearch))
-          || (statusFilter && status !== statusFilter);
-      });
-      if (filteredSlots.length === 0) {
-        document.getElementById('emptyStateHelpText').textContent =
-          'No slots match these filters. Clear one or more filters to view the full schedule.';
-        emptyState.style.display = 'block';
-        grid.style.display = 'none';
-      } else {
-        emptyState.style.display = 'none';
-        grid.style.display = 'grid';
-      }
-
-    } catch (err) {
-      console.warn('Schedule fetch error:', err);
-      loading.style.display = 'none';
-      showAlert('Could not load schedule data from API. Please try again.', 'danger');
-      emptyState.style.display = 'block';
-
-      document.getElementById('metricTotalSlots').textContent = '0';
-      document.getElementById('metricOpenSlots').textContent = '0';
-      document.getElementById('metricBookedSlots').textContent = '0';
-      document.getElementById('metricBlockedSlots').textContent = '0';
-    }
-  }
-
-  function formatIsoTime(isoStr) {
-    return MediSlotTime.formatScheduleTime(isoStr, DOCTOR_TIMEZONE);
-  }
-
-  function escapeHtml(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#039;');
   }
 </script>
 {% endblock %}

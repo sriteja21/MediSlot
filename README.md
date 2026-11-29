@@ -6,27 +6,43 @@ MediSlot is an AWS-hosted doctor portal and appointment platform. The checked-in
 
 - `src/auth` handles registration, login, refresh, and logout.
 - `src/authorizer` validates access tokens and enforces patient/doctor routes.
-- `src/doctor` provides doctor profile, consultation type mutation, availability, blackout, dashboard, and appointment cancellation APIs.
+- `src/doctor` provides doctor profile, consultation type mutation, availability, blackout, dashboard, payments, refunds and notification APIs. Schedule edits re-materialise slots for that doctor only.
 - The doctor portal provides separate Payments and Refunds pages backed by doctor-scoped ledger endpoints; records are ledger state only, since MediSlot does not process payments or transfer refunds.
-- `src/patient` provides doctor search, booking-request submission/status, appointment/payment/refund-ledger views, patient cancellation, and waitlist join/leave/list/accept APIs.
+- `src/patient` provides doctor search, booking-request submission/status, appointment/payment/refund-ledger views, refund previews, notifications, and waitlist join/leave/list/accept APIs (at most five waitlists per patient).
 - `src/read_api` provides the shared authenticated `GET /slots` endpoint for doctor schedule (`date`) and patient availability (`doctor_id`, `date`, optional `consultation_type_id`) requests, plus the doctor consultation-type list and patient doctor-profile reads. The dedicated Lambda selects role-specific responses using authorizer context; reusable slot storage and seat rules live in `src/read_api/service.py`.
-- Patient and doctor cancellations share the refund-tier calculator and slot seat transitions. Refunds are ledger entries only; payments are marked `INITIATED` with `PAY_AT_CLINIC` because MediSlot does not integrate a payment gateway. Successful cancellations release the reserved slot seat; the scheduled cleanup only expires legacy waitlist offers and releases their holds.
+- Patient and doctor cancellations run in the Appointment Lambda: the RDS status change commits first, then the seat is released or, when patients are waiting, converted to a hold and handed to the waitlist through a `SlotSeatFreed` event. Refunds are ledger entries only and no refund row is written for a 0% refund; payments are marked `INITIATED` with `PAY_AT_CLINIC` (and `SUCCESS` when the doctor completes the visit). Free consultations (fee 0) create no payment row.
 - `src/shared/notifications.py` publishes domain events to the custom `MediSlot-Events-{environment}` EventBridge bus. Standard notification and waitlist consumer queues route events to the dedicated dispatchers; the notification dispatcher persists dispatch history and sends email through SES. Set `SESFromEmail` to a verified sender and verify sandbox recipient addresses. Permanent `MessageRejected` responses become `UNDELIVERABLE`; temporary delivery failures retry through SQS and reach the notification DLQ only after the queue retry limit.
 - `src/slot_materialiser` reconciles the next 30 local calendar days in `MediSlot-Slots-*` for one doctor after schedule edits and for all doctors at the daily EventBridge schedule. It has one reserved concurrency slot. Blackout and obsolete availability slots remain visible with `is_active=false`, and reconciliation never modifies slots with booked seats.
 - `src/ec2_app` is the Flask portal served directly by EC2 Nginx over HTTPS, with Gunicorn bound to localhost. Shared browser time and INR formatting helpers are in `src/ec2_app/static/js/shared.js`. A stable Elastic IP is assigned by the EC2 portal stack.
-- RDS and DynamoDB key/index definitions are in `infrastructure/cloudformation/data-stack.yml`. Slot IDs are deterministic `<consultation_type_id>#<start_epoch>` values. The current Slots table is the versioned `MediSlot-Slots-v2-{environment}` table, using `doctor_id` and `slot_sk` (`<start_epoch>#<consultation_type_id>`) as its primary key, `gsi_type_time` for single-slot lookup, and `gsi_doctor_time` (`doctor_id`, `start_time`) for schedule queries. The legacy Slots and waitlist tables remain provisioned to avoid deleting existing data; active legacy offers are cleaned up by the application schedule.
+- RDS and DynamoDB key/index definitions are in `infrastructure/cloudformation/data-stack.yml`. Slot IDs are deterministic `<consultation_type_id>#<start_epoch>` values. The current Slots table is the versioned `MediSlot-Slots-v2-{environment}` table, using `doctor_id` and `slot_sk` (`<start_epoch>#<consultation_type_id>`) as its primary key, `gsi_type_time` for single-slot lookup, and `gsi_doctor_time` (`doctor_id`, `start_time`) for schedule queries. The legacy Slots v1 table remains provisioned to avoid deleting existing data.
 - Booking uses the existing DynamoDB Slots and Idempotency tables plus the FIFO `MediSlot-Booking-{environment}.fifo` queue; it does not add RDS tables. The API requires an `Idempotency-Key`, stores the request in the existing idempotency table, and returns `202 Accepted`. The worker serializes requests by `doctor_id#slot_sk` and atomically reserves a slot and marks the request as reserved using a DynamoDB transaction before it writes the appointment and payment in one RDS transaction. Stable appointment IDs let redelivered SQS messages recover after an RDS commit without reserving another seat or creating a duplicate appointment.
 - A patient may have at most three future `PENDING` or `CONFIRMED` appointments with the same doctor. The booking worker checks this limit under a patient-row lock so parallel booking requests cannot exceed it. DynamoDB Slots `booked_count` and `held_count` track seat reservations; `held_count` protects waitlist offers while a freed seat is handed to the next patient. Because DynamoDB and RDS do not share a transaction, a failed worker can leave a reserved seat while its message is retried or held in the DLQ; the dedicated DLQ processor compensates stuck requests. Queue processing is asynchronous; clients poll `GET /patients/me/booking-requests/{request_id}` for `PENDING`, `CONFIRMED`, or `DECLINED`. Idempotency records contain only `user_id`, `scope_key`, `request_hash`, `status`, `patient_id`, `doctor_id`, `consultation_type_id`, `appointment_datetime`, `slot_reserved`, `appointment_id`, `result_message`, `expires_at`, and `updated_at`.
 
 ## Milestone 6 Components
 
-- `src/appointment` owns cancel, complete, no-show, and reschedule API entry points. Patient and doctor cancel routes use the same refund and seat-release implementation.
-- `src/booking_worker/dlq_handler.py` compensates stuck booking requests found in the booking DLQ.
-- `src/reminder` runs every 15 minutes for 24-hour and 2-hour reminders and stale confirmed appointments that become `NO_SHOW`.
-- `src/shared/waitlist.py`, `src/waitlist_promoter`, and `src/waitlist_sweeper` restore held-seat offers, acceptance, and expiry promotion.
-- `statemachine/reschedule.asl.json` and `src/reschedule` provide the Standard Step Functions reschedule saga and compensation branch.
-- `src/shared/metrics.py` emits `ReschedulesCompensated`, `WaitlistPromotions`, `OffersExpired`, and `NotificationsDispatched` into the `MediSlot` CloudWatch namespace.
-- `.github/workflows/deploy.yml` runs pytest unit tests on every push and mandatory integration-test jobs after dev/test deployments.
+| Component | Owns | Triggered by |
+|---|---|---|
+| `src/appointment` | appointment status, refunds, payment settlement | cancel (both roles), complete, no-show, reschedule start/status |
+| `statemachine/reschedule.asl.json` + `src/reschedule` | seat moves and the appointment time during a reschedule | `POST /patients/me/appointments/{id}/reschedule` |
+| `src/booking_worker/handler.py` | seat reservation, appointment and payment creation | FIFO booking queue |
+| `src/booking_worker/dlq_handler.py` | compensation of stuck bookings | booking DLQ |
+| `src/waitlist_promoter` | hold offers, waitlist entries | `SlotSeatFreed`, `WaitlistOfferExpired` via SQS |
+| `src/waitlist_sweeper` | offer expiry | EventBridge Scheduler, every minute |
+| `src/reminder` | 24h/2h reminder stamps, automatic `NO_SHOW` | EventBridge Scheduler, every 15 minutes |
+| `src/slot_materialiser` | Slots table | doctor edits (one doctor), daily at 00:00 IST (all doctors) |
+| `src/notification_dispatcher` | Notifications table (dispatch log), SES email | notification queue fed by EventBridge |
+
+- **Events.** Every appointment change publishes to the `MediSlot-Events-{environment}` bus. Email events (`AppointmentBooked`, `AppointmentCancelledByPatient`, `AppointmentCancelledByDoctor`, `AppointmentRescheduled`, `WaitlistOfferIssued`, `AppointmentReminder24h`, `AppointmentReminder2h`, `AppointmentNoShow`) route to the notification queue; `SlotSeatFreed` and `WaitlistOfferExpired` route to the waitlist queue. Each queue has its own DLQ and CloudWatch alarm. The dispatch log keys every email by `event_key#detail-type#recipient`, so redelivery never sends a second copy.
+- **Waitlist.** An offer is only created for a held seat, and the promoter skips a held seat that already has a live offer, so one freed seat produces at most one live offer even if events are duplicated. Held seats are not bookable. Offer hold time is the `/MediSlot/{environment}/waitlist/hold-seconds` SSM parameter (120 seconds by default).
+- **Reschedule saga.** Validate, claim target seat, move the RDS row, release the original seat. If the release fails after retries, the saga reverts the row and releases the target seat, ending in `RescheduleCompensated`. Limits: same doctor, at most two reschedules, until six hours before the visit. Fault injection (`fail_at: "release_original"`) is honoured only when the stack runs with `EnableFaultInjection=true` (dev and test in CI; never prod).
+- **Email.** SES does not need a domain. In the SES sandbox, verify the sender (`SESFromEmail`) and each demo recipient. Unverified recipients are marked `UNDELIVERABLE` and still appear on the in-app Notifications page.
+- **Metrics.** `ReschedulesCompensated`, `WaitlistPromotions`, `OffersExpired`, and `NotificationsDispatched` in the `MediSlot` CloudWatch namespace (embedded metric format).
+- **Networking.** Lambdas run in private subnets and reach EventBridge and Step Functions through the `events` and `states` interface endpoints in the Network stack.
+
+## Tests
+
+- `pytest tests/unit` runs on every push without AWS access.
+- `tests/integration` holds Mandatory Test 3 (reschedule compensation) and Mandatory Test 4 (waitlist exclusivity). They run against the deployed dev/test stack after deployment and fail the workflow if skipped. They need the GitHub environment secrets `MEDISLOT_TEST_DOCTOR_ID` (a verified doctor) and `MEDISLOT_TEST_CONSULTATION_TYPE` (that doctor's capacity-1 consultation type with availability more than eight hours ahead).
 
 ## Deployment
 

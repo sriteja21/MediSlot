@@ -1,0 +1,16 @@
+{% extends "patient/_layout.html" %}
+
+{% block title %}Notifications | MediSlot{% endblock %}
+
+{% block page_content %}
+<section class="patient-screen" data-patient-page="notifications">
+  <header class="page-header">
+    <div>
+      <h1 class="page-title">Notifications</h1>
+      <p class="page-subtitle">Updates about your visits. “Not emailed” means your email address is not verified yet.</p>
+    </div>
+    <button type="button" class="btn btn-secondary btn-sm" id="refreshNotifications">Refresh</button>
+  </header>
+  {% include "_notifications_panel.html" %}
+</section>
+{% endblock %}

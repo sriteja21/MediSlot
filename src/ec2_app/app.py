@@ -12,6 +12,7 @@ import re
 import secrets
 from functools import wraps
 from typing import Any
+from urllib.parse import quote
 
 import requests
 from flask import (
@@ -95,8 +96,7 @@ def api_call(
     except requests.RequestException as exc:
         logger.warning("API connection failed. url=%s exc=%s", url, exc)
         return 503, {
-            "message": "Unable to communicate with MediSlot API Gateway. Please try again shortly.",
-            "detail": str(exc),
+            "message": "MediSlot is temporarily unreachable. Please try again shortly.",
         }
 
     # Handle 401 Unauthorized by attempting a token refresh
@@ -449,6 +449,24 @@ def patient_payments():
     return render_template("patient/payments.html", active_page="payments")
 
 
+@app.route("/patient/waitlists", methods=["GET"])
+@patient_required
+def patient_waitlists():
+    return render_template("patient/waitlists.html", active_page="waitlists")
+
+
+@app.route("/patient/notifications", methods=["GET"])
+@patient_required
+def patient_notifications():
+    return render_template("patient/notifications.html", active_page="notifications")
+
+
+@app.route("/doctor/notifications", methods=["GET"])
+@login_required
+def doctor_notifications():
+    return render_template("doctor/notifications.html", active_page="notifications")
+
+
 @app.route("/doctor/profile", methods=["GET"])
 @login_required
 def doctor_profile():
@@ -489,211 +507,108 @@ def doctor_schedule():
 
 
 # ============================================================
-# DOCTOR ACTION PROXY ENDPOINTS (JSON responses for UI interactions)
+# JSON PROXY ENDPOINTS (called by page JavaScript)
+#
+# One table maps each browser-facing URL to its API Gateway route. Every
+# entry checks the signed-in role, so a patient session can never call a
+# doctor route through the portal (the API authorizer enforces it too).
 # ============================================================
 
-@app.route("/doctor/profile/update", methods=["POST"])
-def doctor_profile_update():
-    """Proxy doctor profile updates to PATCH /doctors/me."""
-    data = request.get_json(silent=True) or request.form.to_dict()
-    status, res = api_call("PATCH", "/doctors/me", json_body=data)
-    return jsonify(res), status
+def _number(value: Any, cast: type) -> Any:
+    if value in (None, ""):
+        return value
+    try:
+        return cast(value)
+    except (TypeError, ValueError):
+        return value  # the API returns a clear 400 for bad input
 
 
-@app.route("/doctor/consultation-types/create", methods=["POST"])
-def create_consultation_type():
-    """Proxy creation of consultation types to POST /doctors/me/consultation-types."""
-    data = request.get_json(silent=True) or request.form.to_dict()
-    if "duration_minutes" in data:
-        data["duration_minutes"] = int(data["duration_minutes"])
-    if "capacity" in data:
-        data["capacity"] = int(data["capacity"])
-    if "fee_amount" in data:
-        data["fee_amount"] = float(data["fee_amount"])
-    status, res = api_call("POST", "/doctors/me/consultation-types", json_body=data)
-    return jsonify(res), status
+def _coerce(*fields: tuple[str, type]):
+    def apply(data: dict[str, Any]) -> dict[str, Any]:
+        for name, cast in fields:
+            if name in data:
+                data[name] = _number(data[name], cast)
+        return data
+    return apply
 
 
-@app.route("/doctor/consultation-types/<id>/update", methods=["POST"])
-def update_consultation_type(id: str):
-    """Proxy update of consultation types to PATCH /doctors/me/consultation-types/<id>."""
-    data = request.get_json(silent=True) or request.form.to_dict()
-    if "duration_minutes" in data and data["duration_minutes"]:
-        data["duration_minutes"] = int(data["duration_minutes"])
-    if "capacity" in data and data["capacity"]:
-        data["capacity"] = int(data["capacity"])
-    if "fee_amount" in data and data["fee_amount"]:
-        data["fee_amount"] = float(data["fee_amount"])
-    status, res = api_call("PATCH", f"/doctors/me/consultation-types/{id}", json_body=data)
-    return jsonify(res), status
+CONSULTATION_NUMBERS = _coerce(("duration_minutes", int), ("capacity", int), ("fee_amount", float))
+AVAILABILITY_NUMBERS = _coerce(("day_of_week", int))
+
+# (browser URL, allowed methods, role, upstream path or None to reuse the
+#  request method, upstream method override, body transform)
+PROXY_ROUTES: list[tuple[str, list[str], str, str, str | None, Any]] = [
+    # Doctor configuration
+    ("/doctor/profile/update", ["POST"], "doctor", "/doctors/me", "PATCH", None),
+    ("/doctor/consultation-types/create", ["POST"], "doctor", "/doctors/me/consultation-types", None, CONSULTATION_NUMBERS),
+    ("/doctor/consultation-types/<item_id>/update", ["POST"], "doctor", "/doctors/me/consultation-types/{item_id}", "PATCH", CONSULTATION_NUMBERS),
+    ("/doctor/consultation-types/<item_id>/delete", ["POST"], "doctor", "/doctors/me/consultation-types/{item_id}", "DELETE", None),
+    ("/doctor/availability/create", ["POST"], "doctor", "/doctors/me/availability", None, AVAILABILITY_NUMBERS),
+    ("/doctor/availability/<item_id>/update", ["POST"], "doctor", "/doctors/me/availability/{item_id}", "PATCH", AVAILABILITY_NUMBERS),
+    ("/doctor/availability/<item_id>/delete", ["POST"], "doctor", "/doctors/me/availability/{item_id}", "DELETE", None),
+    ("/doctor/blackouts/create", ["POST"], "doctor", "/doctors/me/blackouts", None, None),
+    ("/doctor/blackouts/<item_id>/delete", ["POST"], "doctor", "/doctors/me/blackouts/{item_id}", "DELETE", None),
+    ("/doctor/photo-upload-url", ["GET"], "doctor", "/doctors/me/photo-upload-url", None, None),
+    # Doctor data
+    ("/api/doctor/profile", ["GET"], "doctor", "/doctors/me", None, None),
+    ("/api/doctor/consultation-types", ["GET"], "doctor", "/doctors/me/consultation-types", None, None),
+    ("/api/doctor/availability", ["GET"], "doctor", "/doctors/me/availability", None, None),
+    ("/api/doctor/blackouts", ["GET"], "doctor", "/doctors/me/blackouts", None, None),
+    ("/api/doctor/dashboard", ["GET"], "doctor", "/doctors/me/dashboard", None, None),
+    ("/api/doctor/payments", ["GET"], "doctor", "/doctors/me/payments", None, None),
+    ("/api/doctor/refunds", ["GET"], "doctor", "/doctors/me/refunds", None, None),
+    ("/api/doctor/notifications", ["GET"], "doctor", "/doctors/me/notifications", None, None),
+    ("/api/doctor/appointments/<appointment_id>/cancel", ["POST"], "doctor", "/doctors/me/appointments/{appointment_id}/cancel", None, None),
+    ("/api/doctor/appointments/<appointment_id>/complete", ["POST"], "doctor", "/doctors/me/appointments/{appointment_id}/complete", None, None),
+    ("/api/doctor/appointments/<appointment_id>/no-show", ["POST"], "doctor", "/doctors/me/appointments/{appointment_id}/no-show", None, None),
+    # Patient
+    ("/api/patient/dashboard", ["GET"], "patient", "/patients/me/dashboard", None, None),
+    ("/api/patient/doctors", ["GET"], "patient", "/patients/doctors/search", None, None),
+    ("/api/patient/doctors/search-options", ["GET"], "patient", "/patients/doctors/search-options", None, None),
+    ("/api/patient/doctors/<doctor_id>", ["GET"], "patient", "/patients/doctors/{doctor_id}", None, None),
+    ("/api/patient/booking-requests/<request_id>", ["GET"], "patient", "/patients/me/booking-requests/{request_id}", None, None),
+    ("/api/patient/appointments/<appointment_id>/refund-preview", ["GET"], "patient", "/patients/me/appointments/{appointment_id}/refund-preview", None, None),
+    ("/api/patient/appointments/<appointment_id>/cancel", ["POST"], "patient", "/patients/me/appointments/{appointment_id}/cancel", None, None),
+    ("/api/patient/appointments/<appointment_id>/reschedule", ["POST"], "patient", "/patients/me/appointments/{appointment_id}/reschedule", None, None),
+    ("/api/patient/reschedules/<reschedule_id>", ["GET"], "patient", "/patients/me/reschedules/{reschedule_id}", None, None),
+    ("/api/patient/waitlists", ["GET", "POST", "DELETE"], "patient", "/patients/me/waitlists", None, None),
+    ("/api/patient/waitlist-offers/<offer_id>/accept", ["POST"], "patient", "/patients/me/waitlist-offers/{offer_id}/accept", None, None),
+    ("/api/patient/notifications", ["GET"], "patient", "/patients/me/notifications", None, None),
+]
+
+SAFE_PATH_VALUE = re.compile(r"[A-Za-z0-9._:#-]{1,128}")
 
 
-@app.route("/doctor/consultation-types/<id>/delete", methods=["POST"])
-def delete_consultation_type(id: str):
-    """Proxy deletion of consultation types to DELETE /doctors/me/consultation-types/<id>."""
-    status, res = api_call("DELETE", f"/doctors/me/consultation-types/{id}")
-    return jsonify(res), status
+def _make_proxy(role: str, upstream: str, method_override: str | None, transform: Any):
+    def proxy(**path_values: str):
+        if session.get("role") != role:
+            return jsonify({"message": f"{role.title()} sign-in required."}), 403
+        if any(not SAFE_PATH_VALUE.fullmatch(value) for value in path_values.values()):
+            return jsonify({"message": "Invalid identifier."}), 400
+        method = method_override or request.method
+        body = None
+        if request.method in {"POST", "PATCH", "DELETE"}:
+            body = request.get_json(silent=True) or request.form.to_dict() or {}
+            if transform:
+                body = transform(body)
+        quoted = {key: quote(value, safe="") for key, value in path_values.items()}
+        status, res = api_call(
+            method,
+            upstream.format(**quoted),
+            json_body=body,
+            params=request.args if request.method == "GET" else None,
+        )
+        return jsonify(res), status
+    return proxy
 
 
-@app.route("/doctor/availability/create", methods=["POST"])
-def create_availability():
-    """Proxy creation of availability pattern to POST /doctors/me/availability."""
-    data = request.get_json(silent=True) or request.form.to_dict()
-    if "day_of_week" in data:
-        data["day_of_week"] = int(data["day_of_week"])
-    status, res = api_call("POST", "/doctors/me/availability", json_body=data)
-    return jsonify(res), status
-
-
-@app.route("/doctor/availability/<id>/delete", methods=["POST"])
-def delete_availability(id: str):
-    """Proxy deletion of availability pattern to DELETE /doctors/me/availability/<id>."""
-    status, res = api_call("DELETE", f"/doctors/me/availability/{id}")
-    return jsonify(res), status
-
-
-@app.route("/doctor/availability/<id>/update", methods=["POST"])
-def update_availability(id: str):
-    data = request.get_json(silent=True) or request.form.to_dict()
-    if "day_of_week" in data:
-        data["day_of_week"] = int(data["day_of_week"])
-    status, res = api_call("PATCH", f"/doctors/me/availability/{id}", json_body=data)
-    return jsonify(res), status
-
-
-@app.route("/doctor/blackouts/create", methods=["POST"])
-def create_blackout():
-    """Proxy creation of blackout date to POST /doctors/me/blackouts."""
-    data = request.get_json(silent=True) or request.form.to_dict()
-    status, res = api_call("POST", "/doctors/me/blackouts", json_body=data)
-    return jsonify(res), status
-
-
-@app.route("/doctor/blackouts/<id>/delete", methods=["POST"])
-def delete_blackout(id: str):
-    """Proxy deletion of blackout date to DELETE /doctors/me/blackouts/<id>."""
-    status, res = api_call("DELETE", f"/doctors/me/blackouts/{id}")
-    return jsonify(res), status
-
-
-@app.route("/doctor/photo-upload-url", methods=["GET"])
-def photo_upload_url():
-    """Proxy request for presigned S3 upload URL for doctor profile photo."""
-    status, res = api_call("GET", "/doctors/me/photo-upload-url", params=request.args)
-    return jsonify(res), status
-
-
-# ============================================================
-# DATA API PROXY ENDPOINTS (Called asynchronously by JavaScript)
-# ============================================================
-
-@app.route("/api/doctor/profile", methods=["GET"])
-def api_doctor_profile():
-    """Proxy to GET /doctors/me."""
-    status, res = api_call("GET", "/doctors/me")
-    return jsonify(res), status
-
-
-@app.route("/api/doctor/consultation-types", methods=["GET"])
-def api_doctor_consultation_types():
-    """Proxy to GET /doctors/me/consultation-types."""
-    status, res = api_call("GET", "/doctors/me/consultation-types", params=request.args)
-    return jsonify(res), status
-
-
-@app.route("/api/doctor/availability", methods=["GET"])
-def api_doctor_availability():
-    """Proxy to GET /doctors/me/availability."""
-    status, res = api_call("GET", "/doctors/me/availability")
-    return jsonify(res), status
-
-
-@app.route("/api/doctor/blackouts", methods=["GET"])
-def api_doctor_blackouts():
-    """Proxy to GET /doctors/me/blackouts."""
-    status, res = api_call("GET", "/doctors/me/blackouts")
-    return jsonify(res), status
-
-
-@app.route("/api/doctor/dashboard", methods=["GET"])
-def api_doctor_dashboard():
-    """Proxy to GET /doctors/me/dashboard."""
-    status, res = api_call("GET", "/doctors/me/dashboard")
-    return jsonify(res), status
-
-
-@app.route("/api/doctor/payments", methods=["GET"])
-def api_doctor_payments():
-    if session.get("role") != "doctor":
-        return jsonify({"message": "Doctor sign-in required."}), 403
-    status, res = api_call("GET", "/doctors/me/payments")
-    return jsonify(res), status
-
-
-@app.route("/api/doctor/refunds", methods=["GET"])
-def api_doctor_refunds():
-    if session.get("role") != "doctor":
-        return jsonify({"message": "Doctor sign-in required."}), 403
-    status, res = api_call("GET", "/doctors/me/refunds")
-    return jsonify(res), status
-
-
-@app.route("/api/doctor/appointments/<appointment_id>/cancel", methods=["POST"])
-def api_doctor_cancel_appointment(appointment_id: str):
-    if session.get("role") != "doctor":
-        return jsonify({"message": "Doctor sign-in required."}), 403
-    status, res = api_call(
-        "POST",
-        f"/doctors/me/appointments/{appointment_id}/cancel",
+for _rule, _methods, _role, _upstream, _override, _transform in PROXY_ROUTES:
+    app.add_url_rule(
+        _rule,
+        endpoint=f"proxy:{_rule}",
+        view_func=_make_proxy(_role, _upstream, _override, _transform),
+        methods=_methods,
     )
-    return jsonify(res), status
-
-
-@app.route("/api/patient/profile", methods=["GET", "PATCH", "DELETE"])
-def api_patient_profile():
-    if session.get("role") != "patient":
-        return jsonify({"message": "Patient sign-in required."}), 403
-    payload = request.get_json(silent=True) if request.method == "PATCH" else None
-    status, res = api_call(
-        request.method,
-        "/patients/me",
-        json_body=payload,
-    )
-    if request.method == "DELETE" and status < 400:
-        session.clear()
-    return jsonify(res), status
-
-
-@app.route("/api/patient/dashboard", methods=["GET"])
-def api_patient_dashboard():
-    if session.get("role") != "patient":
-        return jsonify({"message": "Patient sign-in required."}), 403
-    status, res = api_call("GET", "/patients/me/dashboard")
-    return jsonify(res), status
-
-
-@app.route("/api/patient/doctors", methods=["GET"])
-def api_patient_search_doctors():
-    if session.get("role") != "patient":
-        return jsonify({"message": "Patient sign-in required."}), 403
-    status, res = api_call("GET", "/patients/doctors/search", params=request.args)
-    return jsonify(res), status
-
-
-@app.route("/api/patient/doctors/search-options", methods=["GET"])
-def api_patient_doctor_search_options():
-    if session.get("role") != "patient":
-        return jsonify({"message": "Patient sign-in required."}), 403
-    status, res = api_call("GET", "/patients/doctors/search-options")
-    return jsonify(res), status
-
-
-@app.route("/api/patient/doctors/<doctor_id>", methods=["GET"])
-def api_patient_doctor_profile(doctor_id: str):
-    if session.get("role") != "patient":
-        return jsonify({"message": "Patient sign-in required."}), 403
-    status, res = api_call("GET", f"/patients/doctors/{doctor_id}")
-    return jsonify(res), status
 
 
 @app.route("/api/slots", methods=["GET"])
@@ -704,56 +619,32 @@ def api_slots():
     return jsonify(res), status
 
 
+@app.route("/api/patient/profile", methods=["GET", "PATCH", "DELETE"])
+def api_patient_profile():
+    if session.get("role") != "patient":
+        return jsonify({"message": "Patient sign-in required."}), 403
+    payload = request.get_json(silent=True) if request.method == "PATCH" else None
+    status, res = api_call(request.method, "/patients/me", json_body=payload)
+    if request.method == "DELETE" and status < 400:
+        session.clear()
+    return jsonify(res), status
+
+
 @app.route("/api/patient/book-appointment", methods=["POST"])
 def api_patient_book_appointment():
     if session.get("role") != "patient":
         return jsonify({"message": "Patient sign-in required."}), 403
-
     data = request.get_json(silent=True) or request.form.to_dict()
     idempotency_key = request.headers.get("Idempotency-Key", "").strip()
     if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", idempotency_key):
-        logger.warning(
-            "Booking request arrived without a valid Idempotency-Key; generated a replacement."
-        )
+        # Without a stable key a double click could book twice; the browser
+        # always sends one, so this only covers non-browser callers.
         idempotency_key = secrets.token_hex(16)
     status, res = api_call(
         "POST",
         "/patients/me/appointments",
         json_body=data,
         extra_headers={"Idempotency-Key": idempotency_key},
-    )
-    return jsonify(res), status
-
-
-@app.route("/api/patient/booking-requests/<request_id>", methods=["GET"])
-def api_patient_booking_request_status(request_id: str):
-    if session.get("role") != "patient":
-        return jsonify({"message": "Patient sign-in required."}), 403
-    status, res = api_call(
-        "GET",
-        f"/patients/me/booking-requests/{request_id}",
-    )
-    return jsonify(res), status
-
-
-@app.route("/api/patient/appointments/<appointment_id>/refund-preview", methods=["GET"])
-def api_patient_refund_preview(appointment_id: str):
-    if session.get("role") != "patient":
-        return jsonify({"message": "Patient sign-in required."}), 403
-    status, res = api_call(
-        "GET",
-        f"/patients/me/appointments/{appointment_id}/refund-preview",
-    )
-    return jsonify(res), status
-
-
-@app.route("/api/patient/appointments/<appointment_id>/cancel", methods=["POST"])
-def api_patient_cancel_appointment(appointment_id: str):
-    if session.get("role") != "patient":
-        return jsonify({"message": "Patient sign-in required."}), 403
-    status, res = api_call(
-        "POST",
-        f"/patients/me/appointments/{appointment_id}/cancel",
     )
     return jsonify(res), status
 
