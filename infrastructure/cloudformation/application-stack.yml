@@ -1044,17 +1044,24 @@ Resources:
               ArnEquals:
                 aws:SourceArn: !GetAtt NotificationRule.Arn
 
+  # The waitlist promoter must handle one freed seat at a time, or two runs
+  # could offer the same seat to two patients. A FIFO queue with a single
+  # message group (set on the rule target) serialises it without reserved
+  # Lambda concurrency, which small accounts cannot allocate.
   WaitlistEventsDlq:
     Type: AWS::SQS::Queue
     Properties:
-      QueueName: !Sub "MediSlot-WaitlistEvents-${Environment}-dlq"
+      QueueName: !Sub "MediSlot-WaitlistEvents-${Environment}-dlq.fifo"
+      FifoQueue: true
       SqsManagedSseEnabled: true
       MessageRetentionPeriod: 1209600
 
   WaitlistEventsQueue:
     Type: AWS::SQS::Queue
     Properties:
-      QueueName: !Sub "MediSlot-WaitlistEvents-${Environment}"
+      QueueName: !Sub "MediSlot-WaitlistEvents-${Environment}.fifo"
+      FifoQueue: true
+      ContentBasedDeduplication: true
       SqsManagedSseEnabled: true
       VisibilityTimeout: 360
       RedrivePolicy:
@@ -1074,6 +1081,8 @@ Resources:
       Targets:
         - Id: waitlist-queue
           Arn: !GetAtt WaitlistEventsQueue.Arn
+          SqsParameters:
+            MessageGroupId: waitlist
 
   WaitlistEventsQueuePolicy:
     Type: AWS::SQS::QueuePolicy
@@ -1095,7 +1104,6 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "MediSlot-WaitlistPromoter-${Environment}"
-      ReservedConcurrentExecutions: 1
       CodeUri: ../../src/waitlist_promoter/
       Handler: handler.lambda_handler
       Timeout: 60
@@ -1136,7 +1144,6 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "MediSlot-WaitlistSweeper-${Environment}"
-      ReservedConcurrentExecutions: 1
       CodeUri: ../../src/waitlist_sweeper/
       Handler: handler.lambda_handler
       Timeout: 60
@@ -1481,7 +1488,6 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "MediSlot-Reminder-${Environment}"
-      ReservedConcurrentExecutions: 1
       CodeUri: ../../src/reminder/
       Handler: handler.lambda_handler
       Timeout: 120
@@ -1556,7 +1562,6 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "MediSlot-SlotMaterialiser-${Environment}"
-      ReservedConcurrentExecutions: 1
       Description: !Sub "Materializes the rolling MediSlot appointment window (${Environment})."
       CodeUri: ../../src/slot_materialiser/
       Handler: handler.lambda_handler
