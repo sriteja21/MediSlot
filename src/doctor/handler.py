@@ -35,7 +35,6 @@ from botocore.config import Config
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from shared.database import database_transaction, execute_query, execute_write
-from shared.notifications import list_notifications
 from read_api.service import local_day_utc_bounds, query_doctor_slots
 
 # ============================================================
@@ -83,7 +82,6 @@ ROUTE_METHODS = {
     "/doctors/me/dashboard": {"GET"},
     "/doctors/me/payments": {"GET"},
     "/doctors/me/refunds": {"GET"},
-    "/doctors/me/notifications": {"GET"},
     "/doctors/me/appointments": {"GET"},
 }
 
@@ -208,7 +206,7 @@ def normalize_path(path: str) -> str:
 
 STATIC_ROUTES = {
     "photo-upload-url", "consultation-types", "availability", "blackouts",
-    "dashboard", "payments", "refunds", "notifications", "appointments",
+    "dashboard", "payments", "refunds", "appointments",
 }
 RESOURCE_ROUTES = {"consultation-types", "availability", "blackouts"}
 
@@ -1743,9 +1741,6 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
 
         elif route_pattern == "/doctors/me/appointments":
             return list_doctor_appointments(doctor_id, query_params)
-
-        elif route_pattern == "/doctors/me/notifications":
-            return format_response(200, {"notifications": list_notifications(doctor_id)})
 
         return format_response(404, {"error": f"Route not found: {raw_path}"})
 

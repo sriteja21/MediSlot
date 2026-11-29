@@ -15,7 +15,6 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from shared.booking import calculate_refund, load_refund_policy, slot_sk_for
 from shared.database import execute_query, execute_write
-from shared.notifications import list_notifications
 from shared.waitlist import accept_waitlist_offer, join_waitlist, list_waitlists, remove_waitlist
 from read_api.service import get_slot_by_id, slot_availability_state, slot_id_for_datetime
 
@@ -512,8 +511,7 @@ def _refund_preview(patient_id: str, appointment_id: str) -> tuple[int, dict[str
         "refund_percent": quote["refund_percent"],
         "refund_tier": quote["tier"],
         "currency": "INR",
-        "payment_method": "PAY_AT_CLINIC",
-        "note": "Refund is a ledger estimate only; MediSlot does not process payments.",
+        "payment_method": "PREPAID",
     }
 
 
@@ -711,8 +709,6 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
         status_code, response = _refund_preview(patient_id, path_parts[3])
         return _response(status_code, response)
 
-    if method == "GET" and path == "/patients/me/notifications":
-        return _response(200, {"notifications": list_notifications(patient_id)})
 
     if method == "POST" and path == "/patients/me/appointments":
         payload = _get_request_body(event)

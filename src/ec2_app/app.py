@@ -455,11 +455,6 @@ def patient_waitlists():
     return render_template("patient/waitlists.html", active_page="waitlists")
 
 
-@app.route("/patient/notifications", methods=["GET"])
-@patient_required
-def patient_notifications():
-    return render_template("patient/notifications.html", active_page="notifications")
-
 
 @app.route("/doctor/appointments", methods=["GET"])
 @login_required
@@ -470,11 +465,6 @@ def doctor_appointments():
         doctor_timezone=get_doctor_timezone(),
     )
 
-
-@app.route("/doctor/notifications", methods=["GET"])
-@login_required
-def doctor_notifications():
-    return render_template("doctor/notifications.html", active_page="notifications")
 
 
 @app.route("/doctor/profile", methods=["GET"])
@@ -567,7 +557,6 @@ PROXY_ROUTES: list[tuple[str, list[str], str, str, str | None, Any]] = [
     ("/api/doctor/dashboard", ["GET"], "doctor", "/doctors/me/dashboard", None, None),
     ("/api/doctor/payments", ["GET"], "doctor", "/doctors/me/payments", None, None),
     ("/api/doctor/refunds", ["GET"], "doctor", "/doctors/me/refunds", None, None),
-    ("/api/doctor/notifications", ["GET"], "doctor", "/doctors/me/notifications", None, None),
     ("/api/doctor/appointments", ["GET"], "doctor", "/doctors/me/appointments", None, None),
     ("/api/doctor/appointments/<appointment_id>/cancel", ["POST"], "doctor", "/doctors/me/appointments/{appointment_id}/cancel", None, None),
     ("/api/doctor/appointments/<appointment_id>/complete", ["POST"], "doctor", "/doctors/me/appointments/{appointment_id}/complete", None, None),
@@ -584,7 +573,6 @@ PROXY_ROUTES: list[tuple[str, list[str], str, str, str | None, Any]] = [
     ("/api/patient/reschedules/<reschedule_id>", ["GET"], "patient", "/patients/me/reschedules/{reschedule_id}", None, None),
     ("/api/patient/waitlists", ["GET", "POST", "DELETE"], "patient", "/patients/me/waitlists", None, None),
     ("/api/patient/waitlist-offers/<offer_id>/accept", ["POST"], "patient", "/patients/me/waitlist-offers/{offer_id}/accept", None, None),
-    ("/api/patient/notifications", ["GET"], "patient", "/patients/me/notifications", None, None),
 ]
 
 SAFE_PATH_VALUE = re.compile(r"[A-Za-z0-9._:#-]{1,128}")

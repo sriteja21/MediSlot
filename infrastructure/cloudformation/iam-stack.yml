@@ -375,12 +375,6 @@ Resources:
                       - TableArn:
                           Fn::ImportValue:
                             !Sub "MediSlot-WaitlistTableArn-${Environment}"
-              - Sid: ReadDoctorNotifications
-                Effect: Allow
-                Action: dynamodb:Query
-                Resource:
-                  Fn::ImportValue:
-                    !Sub "MediSlot-NotificationsTableArn-${Environment}"
 
         # ----------------------------------------------------
         # EVENTBRIDGE AND STEP FUNCTIONS
@@ -621,12 +615,6 @@ Resources:
                 Effect: Allow
                 Action: events:PutEvents
                 Resource: !Sub "arn:${AWS::Partition}:events:${Region}:${AWS::AccountId}:event-bus/MediSlot-Events-${Environment}"
-              - Sid: ReadPatientNotifications
-                Effect: Allow
-                Action: dynamodb:Query
-                Resource:
-                  Fn::ImportValue:
-                    !Sub "MediSlot-NotificationsTableArn-${Environment}"
         - PolicyName: !Sub "MediSlot-PatientDoctorPhotos-${Environment}"
           PolicyDocument:
             Version: "2012-10-17"

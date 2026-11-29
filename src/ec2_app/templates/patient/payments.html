@@ -7,25 +7,19 @@
   <header class="page-header">
     <div>
       <h1 class="page-title">Payments</h1>
-      <p class="page-subtitle">You pay at the clinic. MediSlot keeps the record.</p>
+      <p class="page-subtitle">You pay when you book. Refunds for cancelled visits show here too.</p>
     </div>
     <button type="button" class="btn btn-secondary btn-sm" id="refreshPatientPayments">Refresh</button>
   </header>
 
   <div class="stats-grid">
-    <article class="stat-card tone-warning"><div class="stat-label">Due at clinic</div><div class="stat-value" id="paymentTotalDue">—</div></article>
     <article class="stat-card tone-success"><div class="stat-label">Paid</div><div class="stat-value" id="paymentTotalPaid">—</div></article>
+    <article class="stat-card"><div class="stat-label">Paid visits</div><div class="stat-value" id="paymentTotalVisits">—</div></article>
     <article class="stat-card"><div class="stat-label">Refunds</div><div class="stat-value" id="paymentTotalRefunded">—</div></article>
   </div>
 
   <div class="filter-bar">
-    <label>Status
-      <select id="paymentStatusFilter" class="form-control">
-        <option value="">All</option>
-        <option value="INITIATED">Due at clinic</option>
-        <option value="SUCCESS">Paid</option>
-      </select>
-    </label>
+    <input type="hidden" id="paymentStatusFilter" value="">
     <input type="search" id="paymentSearch" class="form-control filter-search" placeholder="Search doctor or visit" aria-label="Search payments">
     <input type="hidden" id="paymentDateFrom"><input type="hidden" id="paymentDateTo">
   </div>

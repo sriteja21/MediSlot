@@ -116,3 +116,32 @@ def test_hand_over_never_strands_a_hold_when_publish_fails():
          mock.patch.object(waitlist, "release_slot_seat") as release:
         waitlist.hand_over_freed_seat({"slot_id": "ct#1"})  # must not raise
     release.assert_called_once_with({"slot_id": "ct#1"}, held=True)
+
+
+def test_patient_cannot_wait_for_a_slot_they_booked():
+    full_slot = {"slot_id": "ct#1", "start_time": "2026-12-04T05:30:00Z", "consultation_type_id": "ct",
+                 "capacity": 1, "booked_count": 1, "held_count": 0, "is_active": True}
+    with mock.patch.object(waitlist, "get_slot_by_id", return_value=full_slot), \
+         mock.patch.object(waitlist, "slot_availability_state", return_value="full"), \
+         mock.patch.object(waitlist, "execute_query", return_value=[{"1": 1}]), \
+         mock.patch.object(waitlist, "waitlist_table") as table:
+        status, body = waitlist.join_waitlist("p1", "ct#1")
+    assert status == 409
+    assert "already booked" in body["message"]
+    table.assert_not_called()
+
+
+def test_promoter_skips_a_waiter_who_already_holds_the_slot():
+    slot = {"slot_id": "ct#1", "start_time": "2026-12-04T05:30:00Z", "consultation_type_id": "ct", "held_count": 1}
+    queue = [{"patient_id": "p1", "expires_at": 9999999999}]
+    with mock.patch.object(waitlist, "_live_offer_count", return_value=0), \
+         mock.patch.object(waitlist, "query_all_items", return_value=queue), \
+         mock.patch.object(waitlist, "_patient_contact", return_value={"user_id": "p1", "email": "a@b"}), \
+         mock.patch.object(waitlist, "patient_holds_slot", return_value=True), \
+         mock.patch.object(waitlist, "waitlist_table") as table, \
+         mock.patch.object(waitlist, "waitlist_offer_table") as offers, \
+         mock.patch.object(waitlist, "release_slot_seat") as release:
+        assert waitlist.promote_waitlist(slot, seat_already_held=True) is None
+    offers.return_value.put_item.assert_not_called()
+    table.return_value.delete_item.assert_called_once()
+    release.assert_called_once_with(slot, held=True)

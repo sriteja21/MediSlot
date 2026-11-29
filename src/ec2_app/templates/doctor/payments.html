@@ -10,7 +10,7 @@
     <div class="page-header">
       <div>
         <h1 class="page-title">Payments</h1>
-        <p class="page-subtitle">Patients pay at the clinic. A visit marked completed counts as paid.</p>
+        <p class="page-subtitle">Patients pay when they book. Cancelled visits are refunded from Refunds.</p>
       </div>
       <button type="button" class="btn btn-secondary btn-sm" id="refreshPayments">Refresh</button>
     </div>
@@ -18,17 +18,10 @@
     <div id="paymentsError" class="page-alert" hidden></div>
 
     <div class="stats-grid">
-      <div class="stat-card tone-warning"><div class="stat-label">Due at clinic</div><div class="stat-value" id="totalDue">—</div><div class="stat-sub" id="countDue"></div></div>
       <div class="stat-card tone-success"><div class="stat-label">Collected</div><div class="stat-value" id="totalPaid">—</div><div class="stat-sub" id="countPaid"></div></div>
+      <div class="stat-card"><div class="stat-label">For cancelled visits</div><div class="stat-value" id="totalCancelled">—</div><div class="stat-sub">See Refunds for what is owed back</div></div>
     </div>
 
-    <div class="filter-bar">
-      <div class="segment-control" role="group" aria-label="Show payments">
-        <button type="button" class="btn btn-sm active" data-payment-filter="" aria-pressed="true">All</button>
-        <button type="button" class="btn btn-sm" data-payment-filter="INITIATED" aria-pressed="false">Due</button>
-        <button type="button" class="btn btn-sm" data-payment-filter="SUCCESS" aria-pressed="false">Collected</button>
-      </div>
-    </div>
 
     <div id="paymentsLoading" class="loading-container"><div class="spinner spinner-lg"></div></div>
     <div id="paymentsTableContainer" class="table-container" hidden>
@@ -50,18 +43,9 @@
   const doctorTimeZone = {{ doctor_timezone|tojson }};
   const esc = MediSlotText.escape;
   let payments = [];
-  let filter = '';
 
   document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('refreshPayments').addEventListener('click', loadPayments);
-    document.querySelectorAll('[data-payment-filter]').forEach(button => button.addEventListener('click', () => {
-      filter = button.dataset.paymentFilter;
-      document.querySelectorAll('[data-payment-filter]').forEach(other => {
-        other.classList.toggle('active', other === button);
-        other.setAttribute('aria-pressed', String(other === button));
-      });
-      render();
-    }));
     loadPayments();
   });
 
@@ -91,11 +75,10 @@
         ['Status', isCancelled(payment)
           ? MediSlotStatus.badge('APPOINTMENT', payment.appointment_status)
           : MediSlotStatus.badge('PAYMENT', payment.payment_status)],
-        ['Paid by', 'At the clinic'],
+        ['Paid', 'When the patient booked'],
         ['Recorded', MediSlotTime.formatShort(payment.created_at, doctorTimeZone)],
       ],
-      note: payment.payment_status === 'INITIATED' && !isCancelled(payment)
-        ? 'Marking the visit Completed records this payment as received.' : '',
+      note: '',
     });
   }
 
@@ -104,15 +87,13 @@
   }
 
   function render() {
-    const due = payments.filter(p => p.payment_status === 'INITIATED' && !isCancelled(p));
     const paid = payments.filter(p => p.payment_status === 'SUCCESS');
     const sum = list => list.reduce((total, p) => total + Number(p.amount || 0), 0);
-    document.getElementById('totalDue').textContent = MediSlotMoney.formatINR(sum(due), 0);
-    document.getElementById('countDue').textContent = `${due.length} visit${due.length === 1 ? '' : 's'}`;
     document.getElementById('totalPaid').textContent = MediSlotMoney.formatINR(sum(paid), 0);
     document.getElementById('countPaid').textContent = `${paid.length} visit${paid.length === 1 ? '' : 's'}`;
+    document.getElementById('totalCancelled').textContent = MediSlotMoney.formatINR(sum(payments.filter(isCancelled)), 0);
 
-    const rows = payments.filter(p => !filter || (p.payment_status === filter && !(filter === 'INITIATED' && isCancelled(p))));
+    const rows = payments;
     document.getElementById('paymentsTableBody').innerHTML = rows.map((payment, index) => `
       <tr data-row="${index}" tabindex="0">
         <td><strong>${esc(MediSlotTime.formatShort(payment.appointment_time, doctorTimeZone))}</strong></td>

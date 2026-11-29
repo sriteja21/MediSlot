@@ -103,68 +103,6 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 });
 
-window.MediSlotNotifications = {
-  LABELS: {
-    AppointmentBooked: 'Booking confirmed',
-    AppointmentCancelledByPatient: 'Cancelled by patient',
-    AppointmentCancelledByDoctor: 'Cancelled by doctor',
-    AppointmentRescheduled: 'Rescheduled',
-    WaitlistOfferIssued: 'Waitlist seat offered',
-    AppointmentReminder24h: 'Reminder: tomorrow',
-    AppointmentReminder2h: 'Reminder: in 2 hours',
-    AppointmentNoShow: 'Marked as missed',
-  },
-  STATUS: {
-    SENT: ['Emailed', 'badge-secondary'],
-    UNDELIVERABLE: ['Not emailed', 'badge-secondary'],
-    FAILED: ['Retrying', 'badge-warning'],
-    PENDING: ['Sending', 'badge-secondary'],
-  },
-
-  async load(url) {
-    const list = document.getElementById('notificationsList');
-    const loading = document.getElementById('notificationsLoading');
-    const empty = document.getElementById('notificationsEmpty');
-    const error = document.getElementById('notificationsError');
-    loading.hidden = false;
-    error.hidden = true;
-    try {
-      const response = await fetch(url);
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.message || data.error || 'Could not load notifications.');
-      const items = data.notifications || [];
-      empty.hidden = items.length > 0;
-      list.replaceChildren(...items.map(item => this.render(item)));
-    } catch (err) {
-      error.textContent = err.message;
-      error.hidden = false;
-    } finally {
-      loading.hidden = true;
-    }
-  },
-
-  render(item) {
-    const card = document.createElement('article');
-    card.className = 'notification-item';
-    const header = document.createElement('div');
-    header.className = 'notification-item-header';
-    const title = document.createElement('strong');
-    title.textContent = this.LABELS[item.event_type] || item.subject || 'Update';
-    const [statusText, statusClass] = this.STATUS[item.status] || [item.status || '', 'badge-secondary'];
-    const badge = document.createElement('span');
-    badge.className = `badge ${statusClass}`;
-    badge.textContent = statusText;
-    const time = document.createElement('time');
-    const created = new Date(Number(item.created_at) * 1000);
-    time.dateTime = created.toISOString();
-    time.textContent = created.toLocaleString();
-    header.append(title, badge, time);
-    const body = document.createElement('p');
-    body.textContent = String(item.message || '').split('\n')[0];
-    card.append(header, body);
-    return card;
-  },
-};
 
 /* Plain-language labels for database status codes, shared by every page. */
 window.MediSlotStatus = {
@@ -178,7 +116,7 @@ window.MediSlotStatus = {
     CANCELLED_BY_DOCTOR: ['Cancelled by doctor', 'badge-full'],
   },
   PAYMENT: {
-    INITIATED: ['Due at clinic', 'badge-warning'],
+    INITIATED: ['Not paid', 'badge-warning'],
     SUCCESS: ['Paid', 'badge-open'],
     FAILED: ['Failed', 'badge-full'],
     REFUNDED: ['Refunded', 'badge-secondary'],
@@ -507,7 +445,7 @@ window.MediSlotDoctorVisit = {
     const ok = await MediSlotDialog.confirm({
       title: complete ? 'Mark as completed?' : 'Mark as missed?',
       message: complete
-        ? `${appointment.patient_name || 'The patient'} attended. The clinic payment is recorded as received.`
+        ? `${appointment.patient_name || 'The patient'} attended. The visit moves to Past.`
         : `${appointment.patient_name || 'The patient'} did not come. The no-show refund policy applies.`,
       confirmLabel: complete ? 'Mark completed' : 'Mark missed',
       cancelLabel: 'Go back',
@@ -546,7 +484,7 @@ window.MediSlotDoctorVisit = {
       ['Visit', [MediSlotText.kind(appointment.consultation_type_name || appointment.visit_name),
         appointment.duration_minutes ? `${appointment.duration_minutes} min` : ''].filter(Boolean).join(' · ')],
       ['Status', MediSlotStatus.badge('APPOINTMENT', appointment.status)],
-      ['Fee', fee > 0 ? `${MediSlotMoney.formatINR(fee, 0)} · ${MediSlotStatus.label('PAYMENT', appointment.payment_status || 'INITIATED')}` : (appointment.fee_amount === undefined ? '' : 'Free')],
+      ['Fee', fee > 0 ? `${MediSlotMoney.formatINR(fee, 0)} · ${MediSlotStatus.label('PAYMENT', appointment.payment_status || 'SUCCESS')}` : (appointment.fee_amount === undefined ? '' : 'Free')],
       ['Refund', refund > 0 ? MediSlotMoney.formatINR(refund, 0) : ''],
       ['Rescheduled', Number(appointment.reschedule_count || 0) ? `${appointment.reschedule_count} time${appointment.reschedule_count > 1 ? 's' : ''}` : ''],
     ];

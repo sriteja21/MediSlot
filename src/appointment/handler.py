@@ -172,7 +172,8 @@ def complete_appointment(appointment_id: str, doctor_id: str) -> tuple[int, dict
     appt, error = _closable_by_doctor(appointment_id, doctor_id)
     if error:
         return error
-    # Cash is collected at the clinic, so completion settles the payment.
+    # New bookings are paid when booked; this only settles payments from
+    # bookings made before that change.
     _close_appointment(
         appt, "COMPLETED", None,
         "UPDATE payments SET payment_status = 'SUCCESS' "

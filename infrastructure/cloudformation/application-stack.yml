@@ -474,9 +474,6 @@ Resources:
             Fn::ImportValue:
               !Sub "MediSlot-SlotsV2TableName-${Environment}"
           SLOT_MATERIALISER_FUNCTION_NAME: !Sub "MediSlot-SlotMaterialiser-${Environment}"
-          NOTIFICATIONS_TABLE:
-            Fn::ImportValue:
-              !Sub "MediSlot-NotificationsTableName-${Environment}"
       Events:
         DoctorProfileGet:
           Type: Api
@@ -574,12 +571,6 @@ Resources:
             RestApiId: !Ref MediSlotApi
             Path: /doctors/me/refunds
             Method: GET
-        DoctorNotificationsGet:
-          Type: Api
-          Properties:
-            RestApiId: !Ref MediSlotApi
-            Path: /doctors/me/notifications
-            Method: GET
         DoctorAppointmentsGet:
           Type: Api
           Properties:
@@ -646,9 +637,6 @@ Resources:
       Environment:
         Variables:
           BOOKING_QUEUE_URL: !Ref MediSlotBookingQueue
-          NOTIFICATIONS_TABLE:
-            Fn::ImportValue:
-              !Sub "MediSlot-NotificationsTableName-${Environment}"
       VpcConfig:
         SecurityGroupIds:
           - Fn::ImportValue:
@@ -736,12 +724,6 @@ Resources:
           Properties:
             RestApiId: !Ref MediSlotApi
             Path: /patients/me/appointments/{appointment_id}/refund-preview
-            Method: GET
-        PatientNotificationsGet:
-          Type: Api
-          Properties:
-            RestApiId: !Ref MediSlotApi
-            Path: /patients/me/notifications
             Method: GET
 
   MediSlotBookingWorkerRole:

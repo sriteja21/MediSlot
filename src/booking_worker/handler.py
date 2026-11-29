@@ -482,7 +482,7 @@ def _create_or_recover_appointment(
                         """
                         INSERT INTO payments (
                             payment_id, appointment_id, amount, payment_status, payment_method
-                        ) VALUES (%s, %s, %s, 'INITIATED', 'PAY_AT_CLINIC')
+                        ) VALUES (%s, %s, %s, 'SUCCESS', 'PREPAID')
                         """,
                         (payment_id, appointment_id, consultation["fee"]),
                     )
@@ -504,7 +504,7 @@ def _create_or_recover_appointment(
                         """
                         INSERT INTO payments (
                             payment_id, appointment_id, amount, payment_status, payment_method
-                        ) VALUES (%s, %s, %s, 'INITIATED', 'PAY_AT_CLINIC')
+                        ) VALUES (%s, %s, %s, 'SUCCESS', 'PREPAID')
                         ON DUPLICATE KEY UPDATE payment_id = payment_id
                         """,
                         (payment_id, appointment_id, consultation["fee"]),

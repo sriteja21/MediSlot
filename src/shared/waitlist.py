@@ -86,15 +86,30 @@ def hold_slot_seat(slot: dict[str, Any]) -> bool:
         raise
 
 
+def patient_holds_slot(patient_id: str, slot: dict[str, Any]) -> bool:
+    """True when the patient already has a live booking for this exact slot."""
+    start = datetime.fromisoformat(str(slot["start_time"]).replace("Z", "+00:00")).astimezone(timezone.utc)
+    rows = execute_query(
+        """SELECT 1 FROM appointments
+           WHERE patient_id = %s AND consultation_type_id = %s AND appointment_datetime = %s
+             AND appointment_status IN ('PENDING', 'CONFIRMED')
+           LIMIT 1""",
+        (patient_id, str(slot["consultation_type_id"]), start.strftime("%Y-%m-%d %H:%M:%S")),
+    )
+    return bool(rows)
+
+
 def join_waitlist(patient_id: str, slot_id: str) -> tuple[int, dict[str, Any]]:
     slot = get_slot_by_id(slot_id)
     state = slot_availability_state(slot)
     if state == "missing":
-        return 404, {"message": "Slot not found."}
+        return 404, {"message": "This time no longer exists."}
     if state == "past":
-        return 409, {"message": "Past slots cannot be waitlisted."}
+        return 409, {"message": "This time has already passed."}
     if state != "full":
-        return 409, {"message": "Waitlists are available only when the slot is full."}
+        return 409, {"message": "This time still has free seats. Book it instead of joining the waitlist."}
+    if patient_holds_slot(patient_id, slot):
+        return 409, {"message": "You have already booked this time, so you cannot join its waitlist."}
 
     joined_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     entry = {
@@ -227,7 +242,8 @@ def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -
         entry_key = {"slot_ref": slot_id, "patient_id": patient_id}
         now = int(time.time())
         contact = _patient_contact(patient_id)
-        if int(entry.get("expires_at") or 0) <= now or not contact:
+        # Skip anyone who expired, closed their account, or already holds this slot.
+        if int(entry.get("expires_at") or 0) <= now or not contact or patient_holds_slot(patient_id, slot):
             waitlist_table().delete_item(Key=entry_key)
             continue
         expires_at = now + waitlist_hold_seconds()
@@ -373,7 +389,7 @@ def accept_waitlist_offer(patient_id: str, offer_id: str) -> tuple[int, dict[str
                     cursor.execute(
                         """INSERT INTO payments
                            (payment_id, appointment_id, amount, payment_status, payment_method)
-                           VALUES (%s, %s, %s, 'INITIATED', 'PAY_AT_CLINIC')""",
+                           VALUES (%s, %s, %s, 'SUCCESS', 'PREPAID')""",
                         (str(uuid.uuid5(uuid.NAMESPACE_URL, f"payment:{offer_id}")),
                          appointment_id, consultation["fee"]),
                     )

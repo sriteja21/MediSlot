@@ -121,7 +121,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const page = screen.dataset.patientPage;
   if (page === 'dashboard') loadDashboard();
   else {
-    loadPatientIdentity();
+    myBookingsReady = loadPatientIdentity();
     if (page !== 'waitlists') refreshOfferBadge();
   }
 
@@ -144,13 +144,23 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   if (page === 'payments') initializePatientPayments();
   if (page === 'waitlists') initializeWaitlists();
-  if (page === 'notifications') initializeNotifications();
 });
+
+let myBookingKeys = new Set();
+let myBookingsReady = Promise.resolve();
+
+function slotKeyFor(consultationTypeId, startValue) {
+  const epoch = Math.floor(new Date(normalizeDateTime(startValue)).getTime() / 1000);
+  return `${consultationTypeId}#${epoch}`;
+}
 
 async function loadPatientIdentity() {
   try {
     const data = await fetchJson('/api/patient/dashboard');
     setPatientName(data.patient?.full_name);
+    myBookingKeys = new Set((data.appointments || [])
+      .filter(item => item.status === 'CONFIRMED' || item.status === 'PENDING')
+      .map(item => slotKeyFor(item.consultation_type_id, item.slot_start_utc)));
   } catch (error) {
     showNotice(error.message || 'Could not load your profile.', 'danger');
   }
@@ -470,6 +480,7 @@ async function loadDoctorSlots() {
     currentWeekSlots = data.slots || [];
     currentWeekFrom = from;
     currentWeekDayCount = dayCount;
+    await myBookingsReady;
     renderDoctorSlots();
   } catch (errorValue) {
     error.textContent = errorValue.message || 'Could not load available times.';
@@ -489,7 +500,7 @@ function renderDoctorSlots() {
   const onlyFreeSeats = document.getElementById('onlyFreeSeats').checked;
   const visibleSlots = slots.filter(slot =>
     !selectedConsultation || slot.consultation_type_id === selectedConsultation
-  ).filter(slot => !onlyFreeSeats || Number(slot.free_seats) > 0);
+  ).filter(slot => !onlyFreeSeats || Number(slot.free_seats) > 0 || myBookingKeys.has(slot.slot_id));
   results.replaceChildren();
 
   const openSlots = slots.filter(slot => Number(slot.free_seats) > 0);
@@ -531,10 +542,11 @@ function renderDoctorSlots() {
 function createPatientSlotCard(slot) {
   const wrapper = document.createElement('article');
   wrapper.className = 'patient-slot-card';
+  const mine = myBookingKeys.has(slot.slot_id);
   const select = document.createElement('button');
   select.type = 'button';
-  select.className = `patient-slot-select${Number(slot.free_seats) > 0 ? '' : ' full'}`;
-  select.disabled = Number(slot.free_seats) <= 0;
+  select.className = `patient-slot-select${mine ? ' mine' : Number(slot.free_seats) > 0 ? '' : ' full'}`;
+  select.disabled = mine || Number(slot.free_seats) <= 0;
   select.setAttribute('aria-pressed', 'false');
   const consultation = (selectedDoctor.consultations || []).find(item =>
     item.consultation_type_id === slot.consultation_type_id
@@ -542,15 +554,14 @@ function createPatientSlotCard(slot) {
   const name = document.createElement('strong');
   name.textContent = formatSlotTime(slot.start_time, selectedDoctor.timezone);
   const details = document.createElement('span');
-  // Only say what differs between cards: the visit type when the doctor offers
-  // several, the seats when a slot takes more than one patient, or "Full".
-  const parts = [];
-  if ((selectedDoctor.consultations || []).length > 1) parts.push(consultation?.name || 'Consultation');
-  if (Number(slot.free_seats) <= 0) parts.push('Full');
-  else if (Number(slot.capacity || 1) > 1) parts.push(`${slot.free_seats} seats left`);
-  details.textContent = parts.join(' · ');
-  select.append(name);
-  if (parts.length) select.append(details);
+  const fee = Number(consultation?.fee || 0);
+  details.textContent = `${consultation?.name || 'Consultation'} · ${fee > 0 ? MediSlotMoney.formatINR(fee, 0) : 'Free'}`;
+  const seats = document.createElement('small');
+  if (mine) seats.textContent = 'Your booking';
+  else if (Number(slot.free_seats) <= 0) seats.textContent = 'Full';
+  else if (Number(slot.capacity || 1) > 1) seats.textContent = `${slot.free_seats} of ${slot.capacity} seats left`;
+  select.append(name, details);
+  if (seats.textContent) select.append(seats);
   select.addEventListener('click', () => {
     selectedSlot = slot;
     document.querySelectorAll('.patient-slot-select').forEach(button => {
@@ -562,7 +573,7 @@ function createPatientSlotCard(slot) {
   });
   wrapper.appendChild(select);
 
-  if (Number(slot.free_seats) <= 0) {
+  if (!mine && Number(slot.free_seats) <= 0) {
     const waitlistButton = document.createElement('button');
     waitlistButton.type = 'button';
     waitlistButton.className = 'btn btn-secondary btn-sm';
@@ -626,10 +637,15 @@ async function bookAppointment() {
       showNotice('Your booking is still processing. You can check its status in a moment.', 'info');
       return;
     }
+    const bookedConsultation = (selectedDoctor.consultations || []).find(item =>
+      item.consultation_type_id === selectedSlot.consultation_type_id
+    );
+    const paid = Number(bookedConsultation?.fee || 0);
     showNotice(
-      `Appointment confirmed for ${formatSlotTime(selectedSlot.start_time, selectedDoctor.timezone)}.`,
+      `Booked for ${formatVisitTime(selectedSlot.start_time)}.${paid > 0 ? ` ${MediSlotMoney.formatINR(paid, 0)} paid.` : ''}`,
       'success',
     );
+    myBookingKeys.add(selectedSlot.slot_id);
     selectedSlot = null;
     await loadDoctorSlots();
   } catch (error) {
@@ -781,7 +797,7 @@ function updateBookingButton() {
   button.disabled = !selectedSlot || Boolean(activeBookingRequestId) || Boolean(differentPendingRequest);
   if (title) {
     title.textContent = selectedSlot
-      ? formatVisitTime(selectedSlot.start_time)
+      ? `${formatVisitTime(selectedSlot.start_time)}`
       : 'Choose a time';
   }
   if (text) {
@@ -789,7 +805,13 @@ function updateBookingButton() {
       item.consultation_type_id === selectedSlot.consultation_type_id
     );
     text.textContent = selectedSlot
-      ? `${consultation?.name || 'Consultation'} · ${Number(consultation?.fee || 0) > 0 ? MediSlotMoney.formatINR(consultation.fee, 0) : 'Free'}`
+      ? [
+          consultation?.name || 'Consultation',
+          consultation?.duration_minutes ? `${consultation.duration_minutes} min` : '',
+          Number(consultation?.fee || 0) > 0
+            ? `${MediSlotMoney.formatINR(consultation.fee, 0)}, paid when you book`
+            : 'Free',
+        ].filter(Boolean).join(' · ')
       : 'Select an open time below.';
   }
 }
@@ -958,7 +980,7 @@ async function cancelAppointment(appointment) {
   const tier = String(quote.refund_tier || '').replaceAll('_', ' ');
   const refundLine = fee <= 0
     ? 'This visit is free, so there is nothing to refund.'
-    : `You get ${MediSlotMoney.formatINR(refund, 0)} back (${quote.refund_percent ?? 0}%${tier ? `, ${tier} before` : ''}), settled by the clinic.`;
+    : `You get ${MediSlotMoney.formatINR(refund, 0)} back (${quote.refund_percent ?? 0}%${tier ? `, ${tier} before` : ''}), refunded to you.`;
   const ok = await MediSlotDialog.confirm({
     title: 'Cancel this appointment?',
     message: `${appointment.doctor_name || 'Your doctor'} · ${formatVisitTime(appointment.slot_start_utc)}. ${refundLine}`,
@@ -1024,11 +1046,11 @@ function showAppointmentDetails(appointment) {
       ['Where', [appointment.hospital_name, appointment.hospital_city].filter(Boolean).join(', ')],
       ['Visit', appointment.consultation_type || 'Consultation'],
       ['Status', MediSlotStatus.badge('APPOINTMENT', appointment.status)],
-      ['Fee', fee > 0 ? `${MediSlotMoney.formatINR(fee, 0)} · ${MediSlotStatus.label('PAYMENT', appointment.payment_status || 'INITIATED')}` : 'Free'],
+      ['Fee', fee > 0 ? `${MediSlotMoney.formatINR(fee, 0)} · ${MediSlotStatus.label('PAYMENT', appointment.payment_status || 'SUCCESS')}` : 'Free'],
       ['Refund', refund > 0 ? MediSlotMoney.formatINR(refund, 0) : ''],
       ['Rescheduled', Number(appointment.reschedule_count || 0) ? `${appointment.reschedule_count} of ${MAX_RESCHEDULES} times` : ''],
     ],
-    note: appointment.status === 'CONFIRMED' && fee > 0 ? 'Pay at the clinic on the day of your visit.' : '',
+    note: '',
     actions,
   });
 }
@@ -1072,8 +1094,7 @@ function renderPatientPayments() {
   if (!body) return;
   const sum = list => list.reduce((total, item) => total + Number(item || 0), 0);
   const live = patientPaymentAppointments.filter(item => !String(item.status || '').startsWith('CANCELLED'));
-  document.getElementById('paymentTotalDue').textContent = MediSlotMoney.formatINR(
-    sum(live.filter(item => (item.payment_status || 'INITIATED') === 'INITIATED').map(item => item.fee_amount)), 0);
+  document.getElementById('paymentTotalVisits').textContent = String(live.filter(item => Number(item.fee_amount || 0) > 0).length);
   document.getElementById('paymentTotalPaid').textContent = MediSlotMoney.formatINR(
     sum(patientPaymentAppointments.filter(item => item.payment_status === 'SUCCESS').map(item => item.fee_amount)), 0);
   document.getElementById('paymentTotalRefunded').textContent = MediSlotMoney.formatINR(
@@ -1082,7 +1103,7 @@ function renderPatientPayments() {
   const query = document.getElementById('paymentSearch').value.trim().toLowerCase();
   const status = document.getElementById('paymentStatusFilter').value;
   const filtered = patientPaymentAppointments.filter(appointment => {
-    const paymentStatus = String(appointment.payment_status || 'INITIATED').toUpperCase();
+    const paymentStatus = String(appointment.payment_status || 'SUCCESS').toUpperCase();
     const searchable = [appointment.doctor_name, appointment.consultation_type].join(' ').toLowerCase();
     return (!query || searchable.includes(query)) && (!status || paymentStatus === status);
   }).sort((a, b) => new Date(normalizeDateTime(b.slot_start_utc)) - new Date(normalizeDateTime(a.slot_start_utc)));
@@ -1101,10 +1122,10 @@ function renderPatientPayments() {
     cell('Visit date', formatVisitTime(appointment.slot_start_utc));
     cell('Doctor', appointment.doctor_name || 'Doctor');
     cell('Visit', appointment.consultation_type || 'Consultation');
-    cell('Amount', MediSlotMoney.formatINR(appointment.fee_amount || 0), 'num');
+    cell('Amount', MediSlotMoney.formatINR(appointment.fee_amount || 0, 0), 'num');
     cell('Status', String(appointment.status || '').startsWith('CANCELLED')
       ? MediSlotStatus.badge('APPOINTMENT', appointment.status)
-      : MediSlotStatus.badge('PAYMENT', appointment.payment_status || 'INITIATED'));
+      : MediSlotStatus.badge('PAYMENT', appointment.payment_status || 'SUCCESS'));
     const details = document.createElement('button');
     details.type = 'button';
     details.className = 'btn btn-secondary btn-sm';
@@ -1134,8 +1155,8 @@ function showPaymentDetails(appointment) {
       ['Amount', MediSlotMoney.formatINR(appointment.fee_amount || 0, 0)],
       ['Status', String(appointment.status || '').startsWith('CANCELLED')
         ? MediSlotStatus.badge('APPOINTMENT', appointment.status)
-        : MediSlotStatus.badge('PAYMENT', appointment.payment_status || 'INITIATED')],
-      ['Paid by', 'At the clinic'],
+        : MediSlotStatus.badge('PAYMENT', appointment.payment_status || 'SUCCESS')],
+      ['Paid', 'When you booked'],
       ['Refund', refund > 0 ? MediSlotMoney.formatINR(refund, 0) : ''],
     ],
     actions: [{ label: 'View appointment', tone: 'secondary', onClick: () => showAppointmentDetails(appointment) }],
@@ -1491,13 +1512,3 @@ document.addEventListener('DOMContentLoaded', () => {
   );
 });
 
-/* ============================================================
-   NOTIFICATIONS
-   ============================================================ */
-
-function initializeNotifications() {
-  document.getElementById('refreshNotifications')?.addEventListener('click', () =>
-    MediSlotNotifications.load('/api/patient/notifications')
-  );
-  MediSlotNotifications.load('/api/patient/notifications');
-}

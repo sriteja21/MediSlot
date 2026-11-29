@@ -1935,52 +1935,6 @@ a.auth-logo:hover {
 }
 
 /* --------------------------------------------------------------------------
-   Notifications
-   -------------------------------------------------------------------------- */
-
-.notification-list {
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-}
-
-.notification-list:empty {
-  display: none;
-}
-
-.notification-item {
-  padding: 0.85rem 1.15rem;
-}
-
-.notification-item + .notification-item {
-  border-top: 1px solid var(--border);
-}
-
-.notification-item-header {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  flex-wrap: wrap;
-}
-
-.notification-item-header strong {
-  font-size: 0.92rem;
-}
-
-.notification-item-header time {
-  margin-left: auto;
-  color: var(--text-dim);
-  font-size: 0.8rem;
-}
-
-.notification-item p {
-  margin-top: 0.2rem;
-  color: var(--text-muted);
-  font-size: 0.88rem;
-}
-
-/* --------------------------------------------------------------------------
    Doctor: schedule agenda
    -------------------------------------------------------------------------- */
 
@@ -2595,4 +2549,16 @@ a.auth-logo:hover {
 
 .agenda-patient[data-row]:hover {
   background: var(--surface-3);
+}
+
+.patient-slot-select.mine {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--text);
+  cursor: default;
+}
+
+.patient-slot-select.mine small {
+  color: var(--primary);
+  font-weight: 600;
 }

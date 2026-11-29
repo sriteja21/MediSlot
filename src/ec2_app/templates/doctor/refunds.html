@@ -10,7 +10,7 @@
     <div class="page-header">
       <div>
         <h1 class="page-title">Refunds</h1>
-        <p class="page-subtitle">Refunds owed for cancelled visits. Settle them at the clinic.</p>
+        <p class="page-subtitle">Money owed back to patients for cancelled visits.</p>
       </div>
       <button type="button" class="btn btn-secondary btn-sm" id="refreshRefunds">Refresh</button>
     </div>
@@ -94,7 +94,7 @@
           ['Status', MediSlotStatus.badge('REFUND', refund.refund_status)],
           ['Recorded', MediSlotTime.formatShort(refund.created_at, doctorTimeZone)],
         ],
-        note: refund.refund_status === 'PENDING' ? 'Settle this refund with the patient at the clinic.' : '',
+        note: refund.refund_status === 'PENDING' ? 'This refund has not been paid back to the patient yet.' : '',
       });
       tr.addEventListener('click', open);
       tr.addEventListener('keydown', event => {

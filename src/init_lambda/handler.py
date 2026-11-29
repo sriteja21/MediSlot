@@ -397,6 +397,19 @@ def _column_exists(cursor: Any, table: str, column: str) -> bool:
     return cursor.fetchone() is not None
 
 
+def migrate_payments_to_prepaid(connection: Connection) -> None:
+    """Bookings are paid when made; mark older 'due at clinic' payments as paid.
+
+    Idempotent: a second run finds no INITIATED rows.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """UPDATE payments SET payment_status = 'SUCCESS', payment_method = 'PREPAID'
+               WHERE payment_status = 'INITIATED'"""
+        )
+    connection.commit()
+
+
 def migrate_appointment_columns(connection: Connection) -> None:
     with connection.cursor() as cursor:
         if not _column_exists(cursor, "appointments", "doctor_id"):
@@ -608,6 +621,7 @@ def initialize_database() -> dict[str, Any]:
 
         migrate_appointment_cancellation_status(connection)
         migrate_appointment_columns(connection)
+        migrate_payments_to_prepaid(connection)
 
         verified_tables = verify_schema(connection)
 

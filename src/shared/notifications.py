@@ -1,4 +1,4 @@
-"""Publish MediSlot domain events to EventBridge and read in-app notifications."""
+"""Publish MediSlot domain events to EventBridge."""
 
 import json
 import logging
@@ -6,12 +6,10 @@ import os
 from typing import Any
 
 import boto3
-from boto3.dynamodb.conditions import Key
 
 
 logger = logging.getLogger(__name__)
 _events = None
-_dynamodb = None
 
 DETAIL_TYPES = {
     "APPOINTMENT_BOOKED": "AppointmentBooked",
@@ -108,33 +106,3 @@ def publish_appointment_notification(
         "doctor_name": contacts["doctor_name"],
         "recipients": recipients,
     })
-
-
-def list_notifications(user_id: str, limit: int = 50) -> list[dict[str, Any]]:
-    """Return the latest in-app notifications for one user, newest first."""
-    global _dynamodb
-    table_name = os.environ.get("NOTIFICATIONS_TABLE", "").strip()
-    if not table_name:
-        return []
-    if _dynamodb is None:
-        _dynamodb = boto3.resource("dynamodb", region_name=os.environ.get("AWS_REGION", "ap-south-1"))
-    table = _dynamodb.Table(table_name)
-    items: list[dict[str, Any]] = []
-    query: dict[str, Any] = {"KeyConditionExpression": Key("recipient_user_id").eq(user_id)}
-    while True:
-        page = table.query(**query)
-        items.extend(page.get("Items", []))
-        if not page.get("LastEvaluatedKey"):
-            break
-        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
-    items.sort(key=lambda item: int(item.get("created_at") or 0), reverse=True)
-    return [
-        {
-            "event_type": item.get("event_type"),
-            "subject": item.get("subject"),
-            "message": item.get("message"),
-            "status": item.get("status"),
-            "created_at": int(item.get("created_at") or 0),
-        }
-        for item in items[:limit]
-    ]
