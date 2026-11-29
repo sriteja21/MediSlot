@@ -146,7 +146,7 @@ Resources:
     Properties:
       Name: !Sub "/MediSlot/${Environment}/waitlist/hold-seconds"
       Type: String
-      Value: "120"
+      Value: "900"
       Description: Duration of a waitlist seat offer in seconds.
       Tags:
         Project: MediSlot
