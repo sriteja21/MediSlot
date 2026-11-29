@@ -232,22 +232,13 @@
       AVAILABILITY_CHANGED: 'No longer in weekly hours',
     }[String(slot.inactive_reason || '').toUpperCase()] || 'Closed';
 
-    const patientsHtml = visits.map(appt => {
-      let actions = '';
-      if (appt.status === 'CONFIRMED') {
-        actions = started
-          ? `<span class="btn-group">
-               <button type="button" class="btn btn-primary btn-sm" data-close="${esc(appt.id)}" data-action="complete">Completed</button>
-               <button type="button" class="btn btn-secondary btn-sm" data-close="${esc(appt.id)}" data-action="no-show">Missed</button>
-             </span>`
-          : `<button type="button" class="btn btn-outline-danger btn-sm" data-cancel="${esc(appt.id)}">Cancel</button>`;
-      }
-      return `
-        <div class="agenda-patient">
+    const typeName = typeNames.get(String(slot.consultation_type_id)) || 'Consultation';
+    visits.forEach(appt => { appt.consultation_type_name = typeName; });
+    const patientsHtml = visits.map((appt, index) => `
+        <div class="agenda-patient" data-row="${index}" tabindex="0" role="button" aria-label="Details for ${esc(appt.patient_name || 'patient')}">
           <span class="agenda-patient-name">${esc(appt.patient_name || 'Patient')} ${appt.status === 'CONFIRMED' ? '' : MediSlotStatus.badgeHtml('APPOINTMENT', appt.status)}</span>
-          ${actions}
-        </div>`;
-    }).join('');
+          ${actionButtons(appt, index)}
+        </div>`).join('');
 
     const pct = Math.min(100, Math.round(((booked + held) / capacity) * 100));
     row.innerHTML = `
@@ -255,7 +246,7 @@
         <small>to ${esc(MediSlotTime.formatScheduleTime(slot.end_time, DOCTOR_TIMEZONE))}</small>
       </div>
       <div>
-        <div class="agenda-type">${esc(typeNames.get(String(slot.consultation_type_id)) || 'Consultation')}</div>
+        <div class="agenda-type">${esc(typeName)}</div>
         ${state === 'closed'
           ? `<div class="agenda-empty">${esc(closedReason)}</div>`
           : visits.length
@@ -268,43 +259,43 @@
           <span class="capacity-text">${booked} of ${capacity} booked${held ? ` · ${held} held` : ''}</span>`}
       </div>`;
 
-    row.querySelectorAll('[data-cancel]').forEach(button =>
-      button.addEventListener('click', () => cancelDoctorAppointment(button.dataset.cancel)));
-    row.querySelectorAll('[data-close]').forEach(button =>
-      button.addEventListener('click', () => closeDoctorAppointment(button.dataset.close, button.dataset.action)));
+    bindVisitRows(row, visits);
     return row;
   }
 
-  async function postAction(url) {
-    const response = await fetch(url, { method: 'POST' });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(result.error || result.message || 'The request failed.');
-    return result;
+  const ACTION_BUTTONS = {
+    cancel: ['Cancel', 'btn-outline-danger'],
+    complete: ['Completed', 'btn-primary'],
+    'no-show': ['Missed', 'btn-secondary'],
+  };
+
+  function actionButtons(appt, index) {
+    const actions = MediSlotDoctorVisit.actionsFor(appt);
+    if (!actions.length) return '';
+    return `<span class="btn-group">${actions.map(action => {
+      const [label, tone] = ACTION_BUTTONS[action];
+      return `<button type="button" class="btn ${tone} btn-sm" data-action="${action}" data-index="${index}">${label}</button>`;
+    }).join('')}</span>`;
   }
 
-  async function cancelDoctorAppointment(appointmentId) {
-    if (!window.confirm('Cancel this appointment? The patient is notified and gets a full refund.')) return;
-    try {
-      const result = await postAction(`/api/doctor/appointments/${encodeURIComponent(appointmentId)}/cancel`);
-      showAlert(`Appointment cancelled. Refund recorded: ${MediSlotMoney.formatINR(result.refund_amount, 0)}.`);
-      loadSchedule();
-    } catch (error) {
-      showAlert(error.message, 'danger');
-    }
-  }
+  const visitCallbacks = {
+    timeZone: DOCTOR_TIMEZONE,
+    onDone: message => { showAlert(message); loadSchedule(); },
+    onError: message => showAlert(message, 'danger'),
+  };
 
-  async function closeDoctorAppointment(appointmentId, action) {
-    const question = action === 'complete'
-      ? 'Mark this visit as completed? The clinic payment is recorded as received.'
-      : 'Mark this patient as missed?';
-    if (!window.confirm(question)) return;
-    try {
-      await postAction(`/api/doctor/appointments/${encodeURIComponent(appointmentId)}/${action}`);
-      showAlert(action === 'complete' ? 'Visit marked as completed.' : 'Visit marked as missed.');
-      loadSchedule();
-    } catch (error) {
-      showAlert(error.message, 'danger');
-    }
+  function bindVisitRows(container, visits) {
+    container.querySelectorAll('[data-action]').forEach(button => button.addEventListener('click', event => {
+      event.stopPropagation();
+      MediSlotDoctorVisit.run(visits[button.dataset.index], button.dataset.action, visitCallbacks);
+    }));
+    container.querySelectorAll('[data-row]').forEach(item => {
+      const open = () => MediSlotDoctorVisit.show(visits[item.dataset.row], visitCallbacks);
+      item.addEventListener('click', open);
+      item.addEventListener('keydown', event => {
+        if ((event.key === 'Enter' || event.key === ' ') && event.target === item) { event.preventDefault(); open(); }
+      });
+    });
   }
 </script>
 {% endblock %}

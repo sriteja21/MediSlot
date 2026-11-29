@@ -47,6 +47,7 @@
           <label for="blackoutReason">Reason <span class="optional-label">Optional</span></label>
           <input type="text" id="blackoutReason" class="form-control" placeholder="Leave, conference, holiday" maxlength="200">
         </div>
+        <div id="blackoutError" class="patient-inline-error" role="alert" data-form-error hidden></div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
@@ -86,6 +87,7 @@
     const input = document.getElementById('blackoutDateInput');
     input.min = localToday();
     input.value = localToday();
+    document.getElementById('blackoutError').hidden = true;
     document.getElementById('addBlackoutModal').classList.add('show');
     input.focus();
   }
@@ -155,14 +157,22 @@
       showAlert(`${formatDate(date)} is now a day off.`);
       loadBlackouts();
     } catch (error) {
-      showAlert(error.message, 'danger');
+      document.getElementById('blackoutError').textContent = error.message;
+      document.getElementById('blackoutError').hidden = false;
     } finally {
       button.disabled = false;
     }
   }
 
   async function handleDeleteBlackout(id) {
-    if (!window.confirm('Remove this day off? Slots will open again on that day.')) return;
+    const ok = await MediSlotDialog.confirm({
+      title: 'Remove this day off?',
+      message: 'Slots open again on that day, so patients can book it.',
+      confirmLabel: 'Remove day off',
+      cancelLabel: 'Keep it',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await postJson(`/doctor/blackouts/${encodeURIComponent(id)}/delete`);
       showAlert('Day off removed.');

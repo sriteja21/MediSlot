@@ -108,14 +108,15 @@
       document.getElementById('appointmentsLoading').hidden = true;
       document.getElementById('appointmentsEmptyState').hidden = recent.length > 0;
       document.getElementById('appointmentsTableContainer').hidden = recent.length === 0;
-      document.getElementById('recentAppointmentsBody').innerHTML = recent.map(appt => `
-        <tr>
+      document.getElementById('recentAppointmentsBody').innerHTML = recent.map((appt, index) => `
+        <tr data-row="${index}" tabindex="0">
           <td><strong>${esc(MediSlotTime.formatShort(appt.slot_start_utc, timeZone))}</strong></td>
           <td>${esc(appt.patient_name || 'Patient')}</td>
           <td>${esc(appt.consultation_type_name || 'Consultation')}</td>
           <td>${MediSlotStatus.badgeHtml('APPOINTMENT', appt.status)}</td>
           <td class="num">${MediSlotMoney.formatINR(appt.fee_amount || 0, 0)}</td>
         </tr>`).join('');
+      bindRows('recentAppointmentsBody', recent, timeZone);
 
       loadToday(timeZone);
     } catch (error) {
@@ -124,6 +125,21 @@
         .forEach(id => { document.getElementById(id).textContent = '—'; });
       ['appointmentsLoading', 'todayLoading'].forEach(id => { document.getElementById(id).hidden = true; });
     }
+  }
+
+  function bindRows(bodyId, list, timeZone) {
+    const callbacks = {
+      timeZone,
+      onDone: message => { MediSlotPageAlert.show('dashboardAlert', message); loadDashboard(); },
+      onError: message => MediSlotPageAlert.show('dashboardAlert', message, 'danger'),
+    };
+    document.querySelectorAll(`#${bodyId} tr[data-row]`).forEach(tr => {
+      const open = () => MediSlotDoctorVisit.show(list[tr.dataset.row], callbacks);
+      tr.addEventListener('click', open);
+      tr.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); }
+      });
+    });
   }
 
   async function loadToday(timeZone) {
@@ -135,13 +151,15 @@
       const visits = (data.appointments || [])
         .filter(appt => !String(appt.status || '').startsWith('CANCELLED'))
         .sort((a, b) => String(a.slot_start_utc).localeCompare(String(b.slot_start_utc)));
-      document.getElementById('todayBody').innerHTML = visits.map(appt => `
-        <tr>
+      visits.forEach(appt => { appt.consultation_type_name = names.get(String(appt.consultation_type_id)) || 'Consultation'; });
+      document.getElementById('todayBody').innerHTML = visits.map((appt, index) => `
+        <tr data-row="${index}" tabindex="0">
           <td><strong>${esc(MediSlotTime.formatScheduleTime(appt.slot_start_utc, timeZone))}</strong></td>
           <td>${esc(appt.patient_name || 'Patient')}</td>
           <td>${esc(names.get(String(appt.consultation_type_id)) || 'Consultation')}</td>
           <td>${MediSlotStatus.badgeHtml('APPOINTMENT', appt.status)}</td>
         </tr>`).join('');
+      bindRows('todayBody', visits, timeZone);
       document.getElementById('todayList').hidden = visits.length === 0;
       document.getElementById('todayEmpty').hidden = visits.length > 0;
     } catch (error) {

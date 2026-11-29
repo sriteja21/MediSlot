@@ -486,10 +486,12 @@ jobs:
             --template-file "$APPLICATION_TEMPLATE" \
             --region "$AWS_REGION"
 
-          test -d .aws-sam/build/MediSlotPatientFunction/pymysql
-          test -d .aws-sam/build/MediSlotReadApiFunction/pymysql
-          test -d .aws-sam/build/MediSlotBookingWorker/pymysql
-          echo "Patient, read API, and booking worker Lambdas include PyMySQL."
+          # Every function that imports shared.database needs PyMySQL in its own
+          # package; without it the Lambda fails at import and API Gateway returns 502.
+          for fn in MediSlotPatientFunction MediSlotReadApiFunction MediSlotBookingWorker                     MediSlotBookingDlqProcessor MediSlotDoctorFunction MediSlotAppointmentFunction                     MediSlotRescheduleFunction MediSlotReminderFunction                     MediSlotWaitlistPromoter MediSlotWaitlistSweeper MediSlotSlotMaterialiserFunction; do
+            test -d ".aws-sam/build/${fn}/pymysql" || { echo "::error::${fn} is missing PyMySQL"; exit 1; }
+          done
+          echo "All database Lambdas include PyMySQL."
 
       - name: Upload built application artifact
         uses: actions/upload-artifact@v4

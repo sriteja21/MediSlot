@@ -580,6 +580,12 @@ Resources:
             RestApiId: !Ref MediSlotApi
             Path: /doctors/me/notifications
             Method: GET
+        DoctorAppointmentsGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /doctors/me/appointments
+            Method: GET
 
   MediSlotBookingDeadLetterQueue:
     Type: AWS::SQS::Queue

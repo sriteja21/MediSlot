@@ -36,27 +36,6 @@
   <div id="patientAppointmentsEmpty" class="patient-empty" hidden></div>
 </section>
 
-<dialog class="patient-dialog patient-refund-dialog" id="refundPreviewDialog" aria-labelledby="refundDialogTitle">
-  <div class="patient-dialog-header">
-    <div>
-      <h2 id="refundDialogTitle">Cancel this appointment?</h2>
-    </div>
-    <button type="button" class="patient-dialog-close" data-close-refund aria-label="Close dialog">&times;</button>
-  </div>
-  <div class="patient-dialog-body">
-    <div class="patient-refund-summary">
-      <div><span>Appointment</span><strong id="refundAppointmentTime">—</strong></div>
-      <div><span>Estimated refund</span><strong id="refundAmount">—</strong></div>
-      <div><span>Why</span><strong id="refundTier">—</strong></div>
-    </div>
-    <p class="patient-dialog-note">Refunds are settled by the clinic. The seat goes to the next patient on the waitlist.</p>
-    <div id="refundDialogError" class="patient-inline-error" role="alert" hidden></div>
-  </div>
-  <div class="patient-dialog-footer">
-    <button type="button" class="btn btn-secondary" data-close-refund>Keep appointment</button>
-    <button type="button" class="btn btn-danger" id="confirmAppointmentCancellation">Yes, cancel</button>
-  </div>
-</dialog>
 <dialog class="patient-dialog" id="rescheduleDialog" aria-labelledby="rescheduleDialogTitle">
   <div class="patient-dialog-header">
     <div>

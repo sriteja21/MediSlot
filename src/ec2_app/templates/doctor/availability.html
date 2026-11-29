@@ -62,6 +62,7 @@
           <select id="patternConsultationType" class="form-control" required></select>
           <div class="form-hint" id="patternTypeHint">Slot length and seats come from the consultation type.</div>
         </div>
+        <div id="patternError" class="patient-inline-error" role="alert" data-form-error hidden></div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-close-modal>Cancel</button>
@@ -133,6 +134,7 @@
     document.getElementById('patternEndTime').value = pattern ? hhmm(pattern.end_local_time) : '13:00';
     if (pattern) document.getElementById('patternConsultationType').value = pattern.consultation_type_id;
     document.getElementById('patternModalTitle').textContent = pattern ? 'Edit hours' : 'Add hours';
+    document.getElementById('patternError').hidden = true;
     document.getElementById('addPatternModal').classList.add('show');
     document.getElementById('patternStartTime').focus();
   }
@@ -201,8 +203,11 @@
     event.preventDefault();
     const start = document.getElementById('patternStartTime').value;
     const end = document.getElementById('patternEndTime').value;
+    const errorBox = document.getElementById('patternError');
+    errorBox.hidden = true;
     if (end <= start) {
-      showAlert('The end time must be after the start time.', 'danger');
+      errorBox.textContent = 'The end time must be after the start time.';
+      errorBox.hidden = false;
       return;
     }
     const button = document.getElementById('addPatternSubmitBtn');
@@ -221,14 +226,25 @@
       showAlert(editingPatternId ? 'Hours updated. Slots refresh in a minute.' : 'Hours added. Slots appear in a minute.');
       loadAvailability();
     } catch (error) {
-      showAlert(error.message, 'danger');
+      errorBox.textContent = error.message;
+      errorBox.hidden = false;
     } finally {
       button.disabled = false;
     }
   }
 
   async function handleDeletePattern(id) {
-    if (!window.confirm('Remove these hours? Booked appointments are kept.')) return;
+    const pattern = availabilityPatterns.find(item => String(item.id) === String(id));
+    const ok = await MediSlotDialog.confirm({
+      title: 'Remove these hours?',
+      message: pattern
+        ? `${WEEK.find(([dow]) => dow === Number(pattern.day_of_week))[1]} ${hhmm(pattern.start_local_time)}–${hhmm(pattern.end_local_time)} will stop taking new bookings.`
+        : 'These hours will stop taking new bookings.',
+      confirmLabel: 'Remove hours',
+      cancelLabel: 'Keep them',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await postJson(`/doctor/availability/${encodeURIComponent(id)}/delete`);
       showAlert('Hours removed.');

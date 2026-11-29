@@ -28,6 +28,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import boto3
+import pymysql
 from botocore.config import Config
 
 # Ensure shared modules can be imported
@@ -83,6 +84,7 @@ ROUTE_METHODS = {
     "/doctors/me/payments": {"GET"},
     "/doctors/me/refunds": {"GET"},
     "/doctors/me/notifications": {"GET"},
+    "/doctors/me/appointments": {"GET"},
 }
 
 # AWS resource singletons
@@ -206,7 +208,7 @@ def normalize_path(path: str) -> str:
 
 STATIC_ROUTES = {
     "photo-upload-url", "consultation-types", "availability", "blackouts",
-    "dashboard", "payments", "refunds", "notifications",
+    "dashboard", "payments", "refunds", "notifications", "appointments",
 }
 RESOURCE_ROUTES = {"consultation-types", "availability", "blackouts"}
 
@@ -384,7 +386,7 @@ def update_doctor_profile(doctor_id: str, body: dict[str, Any]) -> dict[str, Any
     if "full_name" in body:
         full_name = body["full_name"]
         if not isinstance(full_name, str) or not full_name.strip():
-            raise ValueError("full_name must be a non-empty string.")
+            raise ValueError("Enter your full name.")
         name_parts = full_name.strip().split(maxsplit=1)
         update_fields.extend(["first_name = %s", "last_name = %s"])
         update_values.extend([name_parts[0][:100], name_parts[1][:100] if len(name_parts) > 1 else ""])
@@ -399,7 +401,7 @@ def update_doctor_profile(doctor_id: str, body: dict[str, Any]) -> dict[str, Any
     if "years_experience" in body:
         years_exp = body["years_experience"]
         if isinstance(years_exp, bool) or not isinstance(years_exp, int) or not 0 <= years_exp <= 255:
-            raise ValueError("years_experience must be an integer between 0 and 255.")
+            raise ValueError("Years of experience must be a whole number.")
         update_fields.append("experience_years = %s")
         update_values.append(years_exp)
 
@@ -414,7 +416,7 @@ def update_doctor_profile(doctor_id: str, body: dict[str, Any]) -> dict[str, Any
     if "languages" in body:
         languages_raw = body["languages"]
         if not isinstance(languages_raw, list):
-            raise ValueError("languages must be a list of strings.")
+            raise ValueError("Enter languages separated by commas.")
         languages_clean: list[str] = []
         for item in languages_raw:
             if not isinstance(item, str) or not item.strip():
@@ -519,13 +521,13 @@ def create_consultation_type(doctor_id: str, body: dict[str, Any]) -> dict[str, 
 
     fee_amount = body.get("fee_amount")
     if fee_amount is None:
-        raise ValueError("fee_amount is required.")
+        raise ValueError("Enter a fee (use 0 for a free visit).")
     try:
         fee_decimal = Decimal(str(fee_amount))
         if fee_decimal < 0:
             raise ValueError()
     except Exception:
-        raise ValueError("fee_amount must be a non-negative number.")
+        raise ValueError("The fee must be 0 or more.")
 
     capacity = body.get("capacity")
     if kind == "HEALTH_CAMP":
@@ -536,22 +538,39 @@ def create_consultation_type(doctor_id: str, body: dict[str, Any]) -> dict[str, 
             or not isinstance(capacity, int)
             or not 2 <= capacity <= 10
         ):
-            raise ValueError("capacity for HEALTH_CAMP must be between 2 and 10.")
+            raise ValueError("A health camp takes between 2 and 10 patients per slot.")
     else:
         if capacity is not None and capacity != 1:
-            raise ValueError(f"capacity for {kind} must be 1.")
+            raise ValueError("This consultation type takes one patient per slot.")
         capacity = 1
 
     # Keep one consultation configuration per kind for each doctor.
     existing = execute_query(
-        "SELECT consultation_type_id FROM consultation_types WHERE doctor_id = %s AND catalog_type_id = %s",
+        "SELECT consultation_type_id, is_active FROM consultation_types WHERE doctor_id = %s AND catalog_type_id = %s",
         (doctor_id, kind),
     )
-    if existing:
+    if existing and existing[0]["is_active"]:
         return format_response(
             409,
-            {"error": f"A {kind} consultation type already exists for this doctor."},
+            {"error": f"You already offer {catalog_type['name']}. Edit its fee or seats instead of adding it again."},
         )
+    if existing:
+        execute_write(
+            "UPDATE consultation_types SET fee = %s, capacity = %s, is_active = TRUE WHERE consultation_type_id = %s",
+            (fee_decimal, capacity, existing[0]["consultation_type_id"]),
+        )
+        trigger_slot_materialisation(doctor_id)
+        return format_response(200, {
+            "id": existing[0]["consultation_type_id"],
+            "doctor_id": doctor_id,
+            "kind": catalog_type["name"],
+            "catalog_type_id": kind,
+            "duration_minutes": int(catalog_type["duration_minutes"]),
+            "fee_amount": float(fee_decimal),
+            "capacity": capacity,
+            "is_active": True,
+            "reactivated": True,
+        })
 
     new_id = str(uuid.uuid4())
     execute_write(
@@ -612,21 +631,21 @@ def update_consultation_type(
             if fee_decimal < 0:
                 raise ValueError()
         except Exception:
-            raise ValueError("fee_amount must be a non-negative number.")
+            raise ValueError("The fee must be 0 or more.")
         update_clauses.append("fee = %s")
         params.append(fee_decimal)
 
     if "duration_minutes" in body:
-        raise ValueError("Consultation duration is fixed by the catalog and cannot be edited.")
+        raise ValueError("The length of each consultation type is fixed and cannot be changed.")
 
     if "capacity" in body:
         cap = body["capacity"]
         if kind == "HEALTH_CAMP":
             if isinstance(cap, bool) or not isinstance(cap, int) or not 2 <= cap <= 10:
-                raise ValueError("capacity for HEALTH_CAMP must be between 2 and 10.")
+                raise ValueError("A health camp takes between 2 and 10 patients per slot.")
         else:
             if cap != 1:
-                raise ValueError(f"capacity for {kind} must be 1.")
+                raise ValueError("This consultation type takes one patient per slot.")
         update_clauses.append("capacity = %s")
         params.append(cap)
 
@@ -725,14 +744,8 @@ def list_availability(doctor_id: str) -> dict[str, Any]:
         r["is_active"] = bool(r["is_active"])
         if r["fee_amount"] is not None:
             r["fee_amount"] = float(r["fee_amount"])
-        # Format timedeltas from MySQL TIME column to HH:MM:SS
         for time_key in ("start_local_time", "end_local_time"):
-            val = r[time_key]
-            if isinstance(val, timedelta):
-                secs = int(val.total_seconds())
-                h, rem = divmod(secs, 3600)
-                m, s = divmod(rem, 60)
-                r[time_key] = f"{h:02d}:{m:02d}:{s:02d}"
+            r[time_key] = _time_text(r[time_key])
 
     return format_response(200, rows)
 
@@ -740,18 +753,32 @@ def list_availability(doctor_id: str) -> dict[str, Any]:
 def _validate_time_str(time_str: Any, field_name: str) -> str:
     """Validate and normalize HH:MM or HH:MM:SS string."""
     if not isinstance(time_str, str) or not time_str.strip():
-        raise ValueError(f"{field_name} is required in HH:MM format.")
+        raise ValueError("Enter a start and end time.")
     time_str = time_str.strip()
 
     pattern = r"^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$"
     if not re.fullmatch(pattern, time_str):
-        raise ValueError(f"{field_name} must be a valid 24-hour time string (HH:MM or HH:MM:SS).")
+        raise ValueError("Times must be in 24-hour HH:MM format.")
 
     parts = time_str.split(":")
     h = int(parts[0])
     m = int(parts[1])
     s = int(parts[2]) if len(parts) == 3 else 0
     return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+
+def _time_text(value: Any) -> str:
+    """Normalise a MySQL TIME value (PyMySQL returns timedelta) to HH:MM:SS."""
+    if isinstance(value, timedelta):
+        hours, remainder = divmod(int(value.total_seconds()), 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+    if isinstance(value, time_type):
+        return value.strftime("%H:%M:%S")
+    return str(value)
 
 
 def times_overlap(start_a: str, end_a: str, start_b: str, end_b: str) -> bool:
@@ -773,33 +800,38 @@ def find_overlapping_availability_pattern(
     end_local_time: str,
     ignore_pattern_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Return an existing pattern that overlaps with the supplied window."""
+    """Return an existing pattern on the same day that overlaps the window."""
     query = """
-                SELECT ap.pattern_id AS id, ap.start_time AS start_local_time,
-                             ap.end_time AS end_local_time
-                FROM availability_patterns ap
-                JOIN consultation_types ct
-                    ON ct.consultation_type_id = ap.consultation_type_id
-                WHERE ct.doctor_id = %s AND ap.day_of_week = %s AND ap.is_active = TRUE
+        SELECT ap.pattern_id AS id, ap.start_time AS start_local_time,
+               ap.end_time AS end_local_time, catalog.name AS consultation_type_name
+        FROM availability_patterns ap
+        JOIN consultation_types ct ON ct.consultation_type_id = ap.consultation_type_id
+        JOIN consultation_catalog catalog ON catalog.consultation_type_id = ct.catalog_type_id
+        WHERE ct.doctor_id = %s AND ap.day_of_week = %s AND ap.is_active = TRUE
     """
     params: list[Any] = [doctor_id, day_of_week]
-
     if ignore_pattern_id:
         query += " AND ap.pattern_id != %s"
         params.append(ignore_pattern_id)
-
     query += " ORDER BY ap.start_time ASC"
-    rows = execute_query(query, tuple(params))
 
-    for row in rows:
-        if times_overlap(
-            start_local_time,
-            end_local_time,
-            row["start_local_time"],
-            row["end_local_time"],
-        ):
+    for row in execute_query(query, tuple(params)):
+        row["start_local_time"] = _time_text(row["start_local_time"])
+        row["end_local_time"] = _time_text(row["end_local_time"])
+        if times_overlap(start_local_time, end_local_time, row["start_local_time"], row["end_local_time"]):
             return row
     return None
+
+
+def overlap_message(day_of_week: int, overlap: dict[str, Any]) -> str:
+    """Tell the doctor exactly which existing window is in the way."""
+    return (
+        f"These hours overlap your {DAY_NAMES[day_of_week]} "
+        f"{overlap['start_local_time'][:5]}–{overlap['end_local_time'][:5]} "
+        f"({overlap.get('consultation_type_name') or 'consultation'}) window. "
+        "Pick times that do not overlap, or edit that window instead. "
+        "You can have several windows on the same day."
+    )
 
 
 def _future_doctor_appointments(doctor_id: str) -> list[dict[str, Any]]:
@@ -923,13 +955,13 @@ def create_availability(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
         or not isinstance(day_of_week, int)
         or not 0 <= day_of_week <= 6
     ):
-        raise ValueError("day_of_week must be an integer between 0 and 6 (0=Sunday).")
+        raise ValueError("Choose a day of the week.")
 
     start_local_time = _validate_time_str(body.get("start_local_time"), "start_local_time")
     end_local_time = _validate_time_str(body.get("end_local_time"), "end_local_time")
 
     if end_local_time <= start_local_time:
-        raise ValueError("end_local_time must be strictly after start_local_time.")
+        raise ValueError("The end time must be after the start time.")
 
     existing_overlap = find_overlapping_availability_pattern(
         doctor_id,
@@ -938,15 +970,11 @@ def create_availability(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
         end_local_time,
     )
     if existing_overlap:
-        raise ValueError(
-            "Availability overlaps with an existing pattern for this doctor: "
-            f"{start_local_time}-{end_local_time} conflicts with "
-            f"{existing_overlap['start_local_time']}-{existing_overlap['end_local_time']}."
-        )
+        return format_response(409, {"error": overlap_message(day_of_week, existing_overlap)})
 
     ct_id = body.get("consultation_type_id")
     if not isinstance(ct_id, str) or not ct_id.strip():
-        raise ValueError("consultation_type_id is required.")
+        raise ValueError("Choose a consultation type.")
     ct_id = ct_id.strip()
 
     # Validate consultation type belongs to doctor and is active
@@ -957,7 +985,7 @@ def create_availability(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
     if not ct_rows:
         return format_response(
             400,
-            {"error": "Invalid consultation_type_id or consultation type is not active."},
+            {"error": "That consultation type is turned off. Turn it on, or choose another type."},
         )
 
     pattern_id = str(uuid.uuid4())
@@ -1016,9 +1044,9 @@ def delete_availability(doctor_id: str, pattern_id: str) -> dict[str, Any]:
             409,
             {
                 "error": (
-                    f"Cannot delete this availability pattern: "
-                    f"{len(conflicts)} future appointment(s) use it. "
-                    "Cancel those appointments first."
+                    f"These hours have {len(conflicts)} upcoming "
+                    f"booking{'s' if len(conflicts) != 1 else ''}. "
+                    "Cancel those appointments from Appointments first, then remove the hours."
                 )
             },
         )
@@ -1065,12 +1093,12 @@ def update_availability(
         or not isinstance(day_of_week, int)
         or not 0 <= day_of_week <= 6
     ):
-        raise ValueError("day_of_week must be an integer from 0 to 6 (0=Sunday).")
+        raise ValueError("Choose a day of the week.")
 
     start_local_time = _validate_time_str(body.get("start_local_time"), "start_local_time")
     end_local_time = _validate_time_str(body.get("end_local_time"), "end_local_time")
     if end_local_time <= start_local_time:
-        raise ValueError("end_local_time must be after start_local_time.")
+        raise ValueError("The end time must be after the start time.")
 
     existing_overlap = find_overlapping_availability_pattern(
         doctor_id,
@@ -1080,15 +1108,11 @@ def update_availability(
         pattern_id,
     )
     if existing_overlap:
-        raise ValueError(
-            "Availability overlaps with an existing pattern for this doctor: "
-            f"{start_local_time}-{end_local_time} conflicts with "
-            f"{existing_overlap['start_local_time']}-{existing_overlap['end_local_time']}."
-        )
+        return format_response(409, {"error": overlap_message(day_of_week, existing_overlap)})
 
     consultation_type_id = body.get("consultation_type_id")
     if not isinstance(consultation_type_id, str) or not consultation_type_id.strip():
-        raise ValueError("consultation_type_id is required.")
+        raise ValueError("Choose a consultation type.")
     consultation_type_id = consultation_type_id.strip()
 
     consultation_rows = execute_query(
@@ -1099,7 +1123,7 @@ def update_availability(
         (consultation_type_id, doctor_id),
     )
     if not consultation_rows:
-        raise ValueError("consultation_type_id must identify an active type belonging to this doctor.")
+        raise ValueError("That consultation type is turned off. Turn it on, or choose another type.")
 
     existing_pattern = existing_rows[0]
     conflicts = _availability_conflicts(
@@ -1220,12 +1244,12 @@ def create_blackout(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
     """
     blackout_date_raw = body.get("blackout_date")
     if not isinstance(blackout_date_raw, str) or not blackout_date_raw.strip():
-        raise ValueError("blackout_date is required in YYYY-MM-DD format.")
+        raise ValueError("Choose a date.")
 
     try:
         b_date = datetime.strptime(blackout_date_raw.strip(), "%Y-%m-%d").date()
     except ValueError:
-        raise ValueError("blackout_date must be a valid date in YYYY-MM-DD format.")
+        raise ValueError("That date is not valid.")
 
     reason = body.get("reason")
     if reason is not None and not isinstance(reason, str):
@@ -1258,7 +1282,7 @@ def create_blackout(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
     if existing:
         return format_response(
             409,
-            {"error": f"Blackout date '{b_date.isoformat()}' overlaps an existing blackout."},
+            {"error": f"{b_date.strftime('%a %d %b %Y')} is already a day off."},
         )
 
     occupied_appointments = _blackout_appointment_conflicts(
@@ -1271,9 +1295,10 @@ def create_blackout(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
             409,
             {
                 "error": (
-                    f"Cannot add blackout for '{b_date.isoformat()}': "
-                    f"{len(occupied_appointments)} future appointment(s) are already "
-                    "scheduled during this date. Cancel those appointments first."
+                    f"You have {len(occupied_appointments)} "
+                    f"booking{'s' if len(occupied_appointments) != 1 else ''} on "
+                    f"{b_date.strftime('%a %d %b %Y')}. "
+                    "Cancel them from Appointments first, then add the day off."
                 )
             },
         )
@@ -1541,6 +1566,71 @@ def get_doctor_refunds(doctor_id: str) -> dict[str, Any]:
     return format_response(200, {"refunds": refunds})
 
 
+APPOINTMENT_VIEWS = {
+    # view: (WHERE clause on a.*, ORDER BY). Fixed strings, never user input.
+    "upcoming": ("a.appointment_status = 'CONFIRMED' AND a.appointment_datetime >= UTC_TIMESTAMP(3)",
+                 "a.appointment_datetime ASC"),
+    "to_close": ("a.appointment_status = 'CONFIRMED' AND a.appointment_datetime < UTC_TIMESTAMP(3)",
+                 "a.appointment_datetime DESC"),
+    "past": ("a.appointment_status IN ('COMPLETED', 'NO_SHOW')",
+             "a.appointment_datetime DESC"),
+    "cancelled": ("a.appointment_status IN ('CANCELLED', 'CANCELLED_BY_PATIENT', 'CANCELLED_BY_DOCTOR')",
+                  "a.appointment_datetime DESC"),
+}
+
+
+def list_doctor_appointments(doctor_id: str, query_params: dict[str, str]) -> dict[str, Any]:
+    """
+    GET /doctors/me/appointments?view=upcoming|to_close|past|cancelled
+    One page of the doctor's appointments plus the count for every view.
+    """
+    view = str(query_params.get("view") or "upcoming").lower()
+    if view not in APPOINTMENT_VIEWS:
+        raise ValueError("Unknown appointment view.")
+    where, order = APPOINTMENT_VIEWS[view]
+
+    counts_row = execute_query(
+        "SELECT " + ", ".join(
+            f"SUM(CASE WHEN {clause} THEN 1 ELSE 0 END) AS `{name}`"
+            for name, (clause, _) in APPOINTMENT_VIEWS.items()
+        ) + " FROM appointments a WHERE a.doctor_id = %s",
+        (doctor_id,),
+    )
+    counts = {name: int((counts_row[0] if counts_row else {}).get(name) or 0) for name in APPOINTMENT_VIEWS}
+
+    rows = execute_query(
+        f"""
+        SELECT a.appointment_id AS id,
+               a.appointment_datetime AS slot_start_utc,
+               a.appointment_status AS status,
+               a.reschedule_count,
+               CONCAT_WS(' ', p.first_name, p.last_name) AS patient_name,
+               p.phone_number AS patient_phone,
+               catalog.name AS consultation_type_name,
+               catalog.duration_minutes,
+               pay.amount AS fee_amount,
+               pay.payment_status,
+               (SELECT SUM(r.refund_amount) FROM refunds r WHERE r.payment_id = pay.payment_id) AS refund_amount
+        FROM appointments a
+        JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
+        JOIN consultation_catalog catalog ON catalog.consultation_type_id = ct.catalog_type_id
+        LEFT JOIN patients p ON p.patient_id = a.patient_id
+        LEFT JOIN payments pay ON pay.appointment_id = a.appointment_id
+        WHERE a.doctor_id = %s AND {where}
+        ORDER BY {order}
+        LIMIT 200
+        """,
+        (doctor_id,),
+    )
+    for row in rows:
+        start = row["slot_start_utc"]
+        if isinstance(start, datetime) and start.tzinfo is None:
+            row["slot_start_utc"] = start.replace(tzinfo=timezone.utc).isoformat()
+        row["fee_amount"] = float(row["fee_amount"] or 0)
+        row["refund_amount"] = float(row["refund_amount"] or 0)
+    return format_response(200, {"view": view, "counts": counts, "appointments": rows})
+
+
 # ============================================================
 # MAIN ENTRY POINT
 # ============================================================
@@ -1651,6 +1741,9 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
         elif route_pattern == "/doctors/me/refunds":
             return get_doctor_refunds(doctor_id)
 
+        elif route_pattern == "/doctors/me/appointments":
+            return list_doctor_appointments(doctor_id, query_params)
+
         elif route_pattern == "/doctors/me/notifications":
             return format_response(200, {"notifications": list_notifications(doctor_id)})
 
@@ -1660,6 +1753,13 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
         logger.info("Validation error: %s", exc)
         return format_response(400, {"error": str(exc)})
 
+    except pymysql.err.IntegrityError as exc:
+        logger.info("Integrity conflict: %s", exc)
+        return format_response(409, {
+            "error": "This clashes with something you already have (for example, hours for the same "
+                     "consultation type starting at the same time). Change it and try again."
+        })
+
     except Exception as exc:
         logger.exception("Internal error handling request: %s", exc)
-        return format_response(500, {"error": "Internal server error."})
+        return format_response(500, {"error": "Something went wrong on our side. Please try again in a moment."})

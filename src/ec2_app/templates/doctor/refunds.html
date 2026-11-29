@@ -71,8 +71,8 @@
     document.getElementById('countAll').textContent = `${refunds.length} recorded`;
 
     const by = { CANCELLED_BY_PATIENT: 'Patient', CANCELLED_BY_DOCTOR: 'You', NO_SHOW: 'Missed visit' };
-    document.getElementById('refundsTableBody').innerHTML = refunds.map(refund => `
-      <tr>
+    document.getElementById('refundsTableBody').innerHTML = refunds.map((refund, index) => `
+      <tr data-row="${index}" tabindex="0">
         <td><strong>${esc(MediSlotTime.formatShort(refund.appointment_time, doctorTimeZone))}</strong>
           <small>${esc(MediSlotText.kind(refund.consultation_type_name))}</small></td>
         <td>${esc(refund.patient_name || 'Patient')}</td>
@@ -81,6 +81,26 @@
         <td class="num"><strong>${MediSlotMoney.formatINR(refund.refund_amount || 0, 0)}</strong></td>
         <td>${MediSlotStatus.badgeHtml('REFUND', refund.refund_status)}</td>
       </tr>`).join('');
+    document.querySelectorAll('#refundsTableBody tr[data-row]').forEach(tr => {
+      const refund = refunds[tr.dataset.row];
+      const open = () => MediSlotDialog.details({
+        title: 'Refund',
+        subtitle: `${refund.patient_name || 'Patient'} · ${MediSlotTime.formatShort(refund.appointment_time, doctorTimeZone)}`,
+        rows: [
+          ['Visit', MediSlotText.kind(refund.consultation_type_name)],
+          ['Cancelled by', by[refund.appointment_status] || '—'],
+          ['Paid', MediSlotMoney.formatINR(refund.payment_amount || 0, 0)],
+          ['Refund', MediSlotMoney.formatINR(refund.refund_amount || 0, 0)],
+          ['Status', MediSlotStatus.badge('REFUND', refund.refund_status)],
+          ['Recorded', MediSlotTime.formatShort(refund.created_at, doctorTimeZone)],
+        ],
+        note: refund.refund_status === 'PENDING' ? 'Settle this refund with the patient at the clinic.' : '',
+      });
+      tr.addEventListener('click', open);
+      tr.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); }
+      });
+    });
     document.getElementById('refundsTableContainer').hidden = refunds.length === 0;
     document.getElementById('refundsEmpty').hidden = refunds.length > 0;
   }

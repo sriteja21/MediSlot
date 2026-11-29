@@ -1,0 +1,166 @@
+{% extends "base.html" %}
+
+{% block title %}Appointments | MediSlot{% endblock %}
+
+{% block content %}
+<div class="app-wrapper">
+  {% include "doctor/_sidebar.html" %}
+
+  <main class="main-content">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Appointments</h1>
+        <p class="page-subtitle">Every booking with you. Close past visits so payments and reports stay correct.</p>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" id="refreshAppointments">Refresh</button>
+    </div>
+
+    <div id="appointmentsAlert" class="page-alert" hidden></div>
+
+    <div class="filter-bar">
+      <div class="segment-control" role="group" aria-label="Show appointments">
+        <button type="button" class="btn btn-sm active" data-view="upcoming" aria-pressed="true">Upcoming<span data-count="upcoming"></span></button>
+        <button type="button" class="btn btn-sm" data-view="to_close" aria-pressed="false">To close<span data-count="to_close"></span></button>
+        <button type="button" class="btn btn-sm" data-view="past" aria-pressed="false">Past<span data-count="past"></span></button>
+        <button type="button" class="btn btn-sm" data-view="cancelled" aria-pressed="false">Cancelled<span data-count="cancelled"></span></button>
+      </div>
+      <input type="search" id="appointmentSearch" class="form-control filter-search" placeholder="Search patient" aria-label="Search patient">
+    </div>
+
+    <p class="hint view-hint" id="viewHint"></p>
+
+    <div id="appointmentsLoading" class="loading-container"><div class="spinner spinner-lg"></div></div>
+    <div id="appointmentsTable" class="table-container" hidden>
+      <table class="table">
+        <thead>
+          <tr><th>When</th><th>Patient</th><th>Visit</th><th class="num">Fee</th><th>Status</th><th class="actions"><span class="sr-only">Actions</span></th></tr>
+        </thead>
+        <tbody id="appointmentsBody"></tbody>
+      </table>
+    </div>
+    <div id="appointmentsEmpty" class="empty-state" hidden>
+      <div class="empty-title" id="emptyTitle">No appointments</div>
+      <p class="empty-desc" id="emptyText"></p>
+    </div>
+  </main>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const DOCTOR_TIMEZONE = {{ doctor_timezone|tojson }};
+  const esc = MediSlotText.escape;
+  const VIEWS = {
+    upcoming: { hint: 'Confirmed visits that have not started. You can cancel them; the patient gets a full refund.', empty: 'No upcoming appointments.' },
+    to_close: { hint: 'These visits have started but are still open. Mark each one Completed (payment received) or Missed.', empty: 'Nothing to close. Every past visit is marked.' },
+    past: { hint: 'Completed and missed visits.', empty: 'No completed or missed visits yet.' },
+    cancelled: { hint: 'Visits cancelled by you or the patient, with any refund owed.', empty: 'No cancelled appointments.' },
+  };
+  let view = new URLSearchParams(window.location.search).get('view') || 'upcoming';
+  let rows = [];
+
+  document.addEventListener('DOMContentLoaded', () => {
+    if (!VIEWS[view]) view = 'upcoming';
+    document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => setView(button.dataset.view)));
+    document.getElementById('refreshAppointments').addEventListener('click', load);
+    document.getElementById('appointmentSearch').addEventListener('input', render);
+    setView(view);
+  });
+
+  function setView(next) {
+    view = next;
+    document.querySelectorAll('[data-view]').forEach(button => {
+      const active = button.dataset.view === view;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
+    document.getElementById('viewHint').textContent = VIEWS[view].hint;
+    history.replaceState(null, '', view === 'upcoming' ? location.pathname : `?view=${view}`);
+    load();
+  }
+
+  function showAlert(message, type = 'success') {
+    MediSlotPageAlert.show('appointmentsAlert', message, type);
+  }
+
+  async function load() {
+    document.getElementById('appointmentsLoading').hidden = false;
+    document.getElementById('appointmentsTable').hidden = true;
+    document.getElementById('appointmentsEmpty').hidden = true;
+    try {
+      const response = await fetch(`/api/doctor/appointments?view=${encodeURIComponent(view)}`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || data.message || 'Could not load appointments.');
+      rows = data.appointments || [];
+      Object.entries(data.counts || {}).forEach(([name, count]) => {
+        const label = document.querySelector(`[data-count="${name}"]`);
+        if (label) label.textContent = count ? ` ${count}` : '';
+      });
+      const badge = document.getElementById('navToCloseBadge');
+      if (badge) {
+        badge.textContent = String(data.counts?.to_close || 0);
+        badge.hidden = !data.counts?.to_close;
+      }
+      render();
+    } catch (error) {
+      showAlert(error.message, 'danger');
+    } finally {
+      document.getElementById('appointmentsLoading').hidden = true;
+    }
+  }
+
+  function render() {
+    const query = document.getElementById('appointmentSearch').value.trim().toLowerCase();
+    const visible = rows.filter(row => !query || String(row.patient_name || '').toLowerCase().includes(query));
+    const buttons = {
+      cancel: ['Cancel', 'btn-outline-danger'],
+      complete: ['Completed', 'btn-primary'],
+      'no-show': ['Missed', 'btn-secondary'],
+    };
+    document.getElementById('appointmentsBody').innerHTML = visible.map((row, index) => {
+      const fee = Number(row.fee_amount || 0);
+      const actionList = MediSlotDoctorVisit.actionsFor(row);
+      const actions = actionList.length ? `<span class="btn-group">${actionList.map(action =>
+        `<button type="button" class="btn ${buttons[action][1]} btn-sm" data-action="${action}" data-index="${index}">${buttons[action][0]}</button>`
+      ).join('')}</span>` : '';
+      const statusBadge = view === 'to_close'
+        ? '<span class="badge badge-warning">Needs closing</span>'
+        : MediSlotStatus.badgeHtml('APPOINTMENT', row.status);
+      const refund = Number(row.refund_amount || 0) > 0
+        ? `<small>Refund ${MediSlotMoney.formatINR(row.refund_amount, 0)}</small>` : '';
+      return `
+        <tr data-row="${index}" tabindex="0" aria-label="Details for ${esc(row.patient_name || 'patient')}">
+          <td><strong>${esc(MediSlotTime.formatShort(row.slot_start_utc, DOCTOR_TIMEZONE))}</strong>
+            ${Number(row.reschedule_count || 0) ? '<small>Rescheduled</small>' : ''}</td>
+          <td>${esc(row.patient_name || 'Patient')}${row.patient_phone ? `<small>${esc(row.patient_phone)}</small>` : ''}</td>
+          <td>${esc(MediSlotText.kind(row.consultation_type_name))}<small>${Number(row.duration_minutes || 0)} min</small></td>
+          <td class="num">${fee > 0 ? MediSlotMoney.formatINR(fee, 0) : 'Free'}${refund}</td>
+          <td>${statusBadge}</td>
+          <td class="actions">${actions}</td>
+        </tr>`;
+    }).join('');
+    const callbacks = {
+      timeZone: DOCTOR_TIMEZONE,
+      onDone: message => { showAlert(message); load(); },
+      onError: message => showAlert(message, 'danger'),
+    };
+    document.querySelectorAll('#appointmentsBody [data-action]').forEach(button => button.addEventListener('click', event => {
+      event.stopPropagation();
+      MediSlotDoctorVisit.run(visible[button.dataset.index], button.dataset.action, callbacks);
+    }));
+    document.querySelectorAll('#appointmentsBody tr[data-row]').forEach(tr => {
+      const open = () => MediSlotDoctorVisit.show(visible[tr.dataset.row], callbacks);
+      tr.addEventListener('click', open);
+      tr.addEventListener('keydown', event => {
+        if ((event.key === 'Enter' || event.key === ' ') && event.target === tr) { event.preventDefault(); open(); }
+      });
+    });
+
+    document.getElementById('appointmentsTable').hidden = visible.length === 0;
+    document.getElementById('appointmentsEmpty').hidden = visible.length > 0;
+    document.getElementById('emptyTitle').textContent = query ? 'No match' : 'All clear';
+    document.getElementById('emptyText').textContent = query ? `No patient matches “${query}”.` : VIEWS[view].empty;
+  }
+
+</script>
+{% endblock %}

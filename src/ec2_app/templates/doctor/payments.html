@@ -81,6 +81,24 @@
     }
   }
 
+  function showPayment(payment) {
+    MediSlotDialog.details({
+      title: 'Payment',
+      subtitle: `${payment.patient_name || 'Patient'} · ${MediSlotTime.formatShort(payment.appointment_time, doctorTimeZone)}`,
+      rows: [
+        ['Visit', MediSlotText.kind(payment.consultation_type_name)],
+        ['Amount', MediSlotMoney.formatINR(payment.amount || 0, 0)],
+        ['Status', isCancelled(payment)
+          ? MediSlotStatus.badge('APPOINTMENT', payment.appointment_status)
+          : MediSlotStatus.badge('PAYMENT', payment.payment_status)],
+        ['Paid by', 'At the clinic'],
+        ['Recorded', MediSlotTime.formatShort(payment.created_at, doctorTimeZone)],
+      ],
+      note: payment.payment_status === 'INITIATED' && !isCancelled(payment)
+        ? 'Marking the visit Completed records this payment as received.' : '',
+    });
+  }
+
   function isCancelled(payment) {
     return String(payment.appointment_status || '').startsWith('CANCELLED');
   }
@@ -95,8 +113,8 @@
     document.getElementById('countPaid').textContent = `${paid.length} visit${paid.length === 1 ? '' : 's'}`;
 
     const rows = payments.filter(p => !filter || (p.payment_status === filter && !(filter === 'INITIATED' && isCancelled(p))));
-    document.getElementById('paymentsTableBody').innerHTML = rows.map(payment => `
-      <tr>
+    document.getElementById('paymentsTableBody').innerHTML = rows.map((payment, index) => `
+      <tr data-row="${index}" tabindex="0">
         <td><strong>${esc(MediSlotTime.formatShort(payment.appointment_time, doctorTimeZone))}</strong></td>
         <td>${esc(payment.patient_name || 'Patient')}</td>
         <td>${esc(MediSlotText.kind(payment.consultation_type_name))}</td>
@@ -105,6 +123,13 @@
           ? MediSlotStatus.badgeHtml('APPOINTMENT', payment.appointment_status)
           : MediSlotStatus.badgeHtml('PAYMENT', payment.payment_status)}</td>
       </tr>`).join('');
+    document.querySelectorAll('#paymentsTableBody tr[data-row]').forEach(tr => {
+      const open = () => showPayment(rows[tr.dataset.row]);
+      tr.addEventListener('click', open);
+      tr.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); }
+      });
+    });
     document.getElementById('paymentsTableContainer').hidden = rows.length === 0;
     document.getElementById('paymentsEmpty').hidden = rows.length > 0;
   }

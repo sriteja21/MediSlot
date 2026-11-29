@@ -461,6 +461,16 @@ def patient_notifications():
     return render_template("patient/notifications.html", active_page="notifications")
 
 
+@app.route("/doctor/appointments", methods=["GET"])
+@login_required
+def doctor_appointments():
+    return render_template(
+        "doctor/appointments.html",
+        active_page="appointments",
+        doctor_timezone=get_doctor_timezone(),
+    )
+
+
 @app.route("/doctor/notifications", methods=["GET"])
 @login_required
 def doctor_notifications():
@@ -558,6 +568,7 @@ PROXY_ROUTES: list[tuple[str, list[str], str, str, str | None, Any]] = [
     ("/api/doctor/payments", ["GET"], "doctor", "/doctors/me/payments", None, None),
     ("/api/doctor/refunds", ["GET"], "doctor", "/doctors/me/refunds", None, None),
     ("/api/doctor/notifications", ["GET"], "doctor", "/doctors/me/notifications", None, None),
+    ("/api/doctor/appointments", ["GET"], "doctor", "/doctors/me/appointments", None, None),
     ("/api/doctor/appointments/<appointment_id>/cancel", ["POST"], "doctor", "/doctors/me/appointments/{appointment_id}/cancel", None, None),
     ("/api/doctor/appointments/<appointment_id>/complete", ["POST"], "doctor", "/doctors/me/appointments/{appointment_id}/complete", None, None),
     ("/api/doctor/appointments/<appointment_id>/no-show", ["POST"], "doctor", "/doctors/me/appointments/{appointment_id}/no-show", None, None),
@@ -598,6 +609,14 @@ def _make_proxy(role: str, upstream: str, method_override: str | None, transform
             json_body=body,
             params=request.args if request.method == "GET" else None,
         )
+        if status >= 500:
+            # API Gateway's own 5xx bodies ("Internal server error", "Endpoint
+            # request timed out") mean nothing to a patient or doctor.
+            logger.warning("Upstream %s %s returned %s: %s", method, upstream, status, res)
+            specific = res.get("error") if isinstance(res, dict) else None
+            generic = {"Internal server error.", "Something went wrong on our side. Please try again in a moment."}
+            if not specific or specific in generic:
+                res = {"message": "MediSlot could not finish that just now. Nothing was changed. Please try again in a minute."}
         return jsonify(res), status
     return proxy
 

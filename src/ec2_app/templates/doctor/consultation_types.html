@@ -56,6 +56,7 @@
             <div id="addCapacityHint" class="form-hint">One patient per slot.</div>
           </div>
         </div>
+        <div id="addError" class="patient-inline-error" role="alert" data-form-error hidden></div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-close-modal="addModal">Cancel</button>
@@ -85,6 +86,7 @@
           </div>
         </div>
         <p class="hint">Changes apply to slots that have no bookings yet.</p>
+        <div id="editError" class="patient-inline-error" role="alert" data-form-error hidden></div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-close-modal="editModal">Cancel</button>
@@ -133,6 +135,7 @@
   function openAddModal() {
     document.getElementById('addTypeForm').reset();
     applyKindLimits();
+    document.getElementById('addError').hidden = true;
     document.getElementById('addModal').classList.add('show');
     document.getElementById('addKind').focus();
   }
@@ -143,6 +146,7 @@
     document.getElementById('editTypeId').value = item.id;
     document.getElementById('editFee').value = Number(item.fee_amount || 0);
     document.getElementById('editCapacity').value = item.capacity || 1;
+    document.getElementById('editError').hidden = true;
     document.getElementById('editModal').classList.add('show');
     document.getElementById('editFee').focus();
   }
@@ -176,15 +180,17 @@
               <div><span>Length</span><strong>${Number(type.duration_minutes || 0)} min</strong></div>
               <div><span>Seats</span><strong>${Number(type.capacity || 1)}</strong></div>
             </div>
-            ${active ? `
             <div class="type-card-actions">
-              <button type="button" class="btn btn-outline-danger btn-sm" data-deactivate="${esc(type.id)}">Turn off</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-edit="${esc(type.id)}">Edit</button>
-            </div>` : ''}
+              ${active
+                ? `<button type="button" class="btn btn-outline-danger btn-sm" data-deactivate="${esc(type.id)}">Turn off</button>
+                   <button type="button" class="btn btn-secondary btn-sm" data-edit="${esc(type.id)}">Edit</button>`
+                : `<button type="button" class="btn btn-secondary btn-sm" data-activate="${esc(type.id)}">Turn on</button>`}
+            </div>
           </article>`;
       }).join('');
       grid.querySelectorAll('[data-edit]').forEach(button => button.addEventListener('click', () => openEditModal(button.dataset.edit)));
       grid.querySelectorAll('[data-deactivate]').forEach(button => button.addEventListener('click', () => handleDeleteType(button.dataset.deactivate)));
+      grid.querySelectorAll('[data-activate]').forEach(button => button.addEventListener('click', () => handleActivateType(button.dataset.activate)));
       grid.hidden = consultationTypesList.length === 0;
       empty.hidden = consultationTypesList.length > 0;
     } catch (error) {
@@ -211,17 +217,20 @@
     button.disabled = true;
     const kind = document.getElementById('addKind').value;
     try {
-      await submitJson('/doctor/consultation-types/create', {
+      const result = await submitJson('/doctor/consultation-types/create', {
         kind,
         fee_amount: parseFloat(document.getElementById('addFee').value),
         capacity: parseInt(document.getElementById('addCapacity').value, 10),
       });
       closeModal('addModal');
-      showAlert(`${MediSlotText.kind(kind)} added. Add weekly hours for it so patients can book.`);
+      showAlert(result.reactivated
+        ? `${MediSlotText.kind(kind)} is turned back on with the new fee and seats.`
+        : `${MediSlotText.kind(kind)} added. Add weekly hours for it so patients can book.`);
       MediSlotDoctor._types = null;
       loadConsultationTypes();
     } catch (error) {
-      showAlert(error.message, 'danger');
+      document.getElementById('addError').textContent = error.message;
+      document.getElementById('addError').hidden = false;
     } finally {
       button.disabled = false;
     }
@@ -240,14 +249,34 @@
       showAlert('Saved.');
       loadConsultationTypes();
     } catch (error) {
-      showAlert(error.message, 'danger');
+      document.getElementById('editError').textContent = error.message;
+      document.getElementById('editError').hidden = false;
     } finally {
       button.disabled = false;
     }
   }
 
+  async function handleActivateType(id) {
+    try {
+      await submitJson(`/doctor/consultation-types/${encodeURIComponent(id)}/update`, { is_active: true });
+      showAlert('Turned on. Patients can book it during your weekly hours.');
+      MediSlotDoctor._types = null;
+      loadConsultationTypes();
+    } catch (error) {
+      showAlert(error.message, 'danger');
+    }
+  }
+
   async function handleDeleteType(id) {
-    if (!window.confirm('Turn off this consultation type? Existing bookings are kept; no new bookings are taken.')) return;
+    const type = consultationTypesList.find(item => String(item.id) === String(id));
+    const ok = await MediSlotDialog.confirm({
+      title: `Turn off ${MediSlotText.kind(type && type.kind)}?`,
+      message: 'Existing bookings are kept. No new bookings are taken until you turn it back on.',
+      confirmLabel: 'Turn off',
+      cancelLabel: 'Keep it on',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await submitJson(`/doctor/consultation-types/${encodeURIComponent(id)}/delete`);
       showAlert('Consultation type turned off.');

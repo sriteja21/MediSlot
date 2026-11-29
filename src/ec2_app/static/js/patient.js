@@ -12,7 +12,6 @@ let availabilityWeek = 0;
 let availabilityStart = null;
 let currentWeekSlots = [];
 let patientAppointments = [];
-let pendingRefundAppointment = null;
 let activeBookingRequestId = sessionStorage.getItem('medislotPendingBookingRequest');
 
 async function initializePatientProfile() {
@@ -81,7 +80,14 @@ async function initializePatientProfile() {
         });
 
         document.getElementById('deactivatePatientAccount').addEventListener('click', async () => {
-            if (!window.confirm('Deactivate your MediSlot patient account?')) return;
+            const ok = await MediSlotDialog.confirm({
+              title: 'Deactivate your account?',
+              message: 'You will be signed out and will not be able to sign in again. Upcoming appointments are not cancelled automatically.',
+              confirmLabel: 'Deactivate',
+              cancelLabel: 'Keep my account',
+              tone: 'danger',
+            });
+            if (!ok) return;
             await fetchJson('/api/patient/profile', { method: 'DELETE' });
             window.location.assign('/login');
         });
@@ -111,13 +117,6 @@ document.addEventListener('DOMContentLoaded', () => {
   const screen = document.querySelector('[data-patient-page]');
   if (!screen) return;
 
-  document.querySelectorAll('[data-close-dialog]').forEach(button =>
-    button.addEventListener('click', () => document.getElementById('appointmentDetailsDialog').close())
-  );
-  const appointmentDetailsDialog = document.getElementById('appointmentDetailsDialog');
-  appointmentDetailsDialog?.addEventListener('click', event => {
-    if (event.target === appointmentDetailsDialog) appointmentDetailsDialog.close();
-  });
 
   const page = screen.dataset.patientPage;
   if (page === 'dashboard') loadDashboard();
@@ -135,8 +134,13 @@ document.addEventListener('DOMContentLoaded', () => {
   if (page === 'appointments') {
     document.getElementById('refreshAppointments').addEventListener('click', loadAppointments);
     initializeAppointmentFilters();
-    initializeRefundDialog();
-    loadAppointments();
+    loadAppointments().then(() => {
+      const wanted = new URLSearchParams(window.location.search).get('reschedule');
+      if (!wanted) return;
+      history.replaceState(null, '', window.location.pathname);
+      const appointment = patientAppointments.find(item => item.id === wanted);
+      if (appointment && canReschedule(appointment)) openRescheduleDialog(appointment);
+    });
   }
   if (page === 'payments') initializePatientPayments();
   if (page === 'waitlists') initializeWaitlists();
@@ -855,34 +859,6 @@ function appointmentBucket(appointment) {
   return status === 'CONFIRMED' && future ? 'upcoming' : 'past';
 }
 
-function initializeRefundDialog() {
-  const dialog = document.getElementById('refundPreviewDialog');
-  document.querySelectorAll('[data-close-refund]').forEach(button =>
-    button.addEventListener('click', () => dialog.close())
-  );
-  document.getElementById('confirmAppointmentCancellation').addEventListener('click', async event => {
-    if (!pendingRefundAppointment) return;
-    const button = event.currentTarget;
-    const error = document.getElementById('refundDialogError');
-    button.disabled = true;
-    error.hidden = true;
-    try {
-      const result = await fetchJson(
-        `/api/patient/appointments/${encodeURIComponent(pendingRefundAppointment.id)}/cancel`,
-        { method: 'POST' },
-      );
-      dialog.close();
-      pendingRefundAppointment = null;
-      showNotice(`Appointment cancelled. Estimated refund: ${MediSlotMoney.formatINR(result.refund_amount)}.`, 'success');
-      await loadAppointments();
-    } catch (requestError) {
-      error.textContent = requestError.message || 'Could not cancel this appointment.';
-      error.hidden = false;
-    } finally {
-      button.disabled = false;
-    }
-  });
-}
 
 function renderAppointments() {
   const table = document.getElementById('patientAppointmentsContainer');
@@ -970,21 +946,44 @@ function createAppointmentRow(appointment) {
 }
 
 async function cancelAppointment(appointment) {
+  let quote;
   try {
-    const quote = await fetchJson(
-      `/api/patient/appointments/${encodeURIComponent(appointment.id)}/refund-preview`,
-    );
-    pendingRefundAppointment = appointment;
-    document.getElementById('refundAppointmentTime').textContent = formatVisitTime(appointment.slot_start_utc);
-    document.getElementById('refundAmount').textContent = MediSlotMoney.formatINR(quote.refund_amount || 0);
-    const tier = String(quote.refund_tier || '').replaceAll('_', ' ');
-    document.getElementById('refundTier').textContent =
-      `${quote.refund_percent ?? 0}% back${tier ? ` (${tier.charAt(0).toUpperCase()}${tier.slice(1)} before)` : ''}`;
-    document.getElementById('refundDialogError').hidden = true;
-    document.getElementById('refundPreviewDialog').showModal();
+    quote = await fetchJson(`/api/patient/appointments/${encodeURIComponent(appointment.id)}/refund-preview`);
+  } catch (error) {
+    showNotice(error.message || 'Could not check the refund for this appointment.', 'danger');
+    return;
+  }
+  const fee = Number(appointment.fee_amount || 0);
+  const refund = Number(quote.refund_amount || 0);
+  const tier = String(quote.refund_tier || '').replaceAll('_', ' ');
+  const refundLine = fee <= 0
+    ? 'This visit is free, so there is nothing to refund.'
+    : `You get ${MediSlotMoney.formatINR(refund, 0)} back (${quote.refund_percent ?? 0}%${tier ? `, ${tier} before` : ''}), settled by the clinic.`;
+  const ok = await MediSlotDialog.confirm({
+    title: 'Cancel this appointment?',
+    message: `${appointment.doctor_name || 'Your doctor'} · ${formatVisitTime(appointment.slot_start_utc)}. ${refundLine}`,
+    confirmLabel: 'Cancel appointment',
+    cancelLabel: 'Keep it',
+    tone: 'danger',
+  });
+  if (!ok) return;
+  try {
+    const result = await fetchJson(`/api/patient/appointments/${encodeURIComponent(appointment.id)}/cancel`, { method: 'POST' });
+    showNotice(Number(result.refund_amount || 0) > 0
+      ? `Appointment cancelled. Refund of ${MediSlotMoney.formatINR(result.refund_amount, 0)} recorded.`
+      : 'Appointment cancelled.', 'success');
+    refreshCurrentPage();
   } catch (error) {
     showNotice(error.message || 'Could not cancel this appointment.', 'danger');
   }
+}
+
+/* Reload whatever list the current page shows after a change. */
+function refreshCurrentPage() {
+  const page = document.querySelector('[data-patient-page]')?.dataset.patientPage;
+  if (page === 'appointments') loadAppointments();
+  else if (page === 'dashboard') loadDashboard();
+  else if (page === 'payments') loadPatientPayments();
 }
 
 function createAppointmentItem(appointment) {
@@ -1007,31 +1006,31 @@ function createAppointmentItem(appointment) {
 }
 
 function showAppointmentDetails(appointment) {
-  const body = document.getElementById('appointmentDetailsBody');
-  if (!body) return;
   const fee = Number(appointment.fee_amount || 0);
-  const details = [
-    ['When', formatVisitTime(appointment.slot_start_utc)],
-    ['Doctor', appointment.doctor_name || 'Doctor'],
-    ['Where', [appointment.hospital_name, appointment.hospital_city].filter(Boolean).join(', ') || '—'],
-    ['Visit', appointment.consultation_type || 'Consultation'],
-    ['Status', MediSlotStatus.label('APPOINTMENT', appointment.status)],
-    ['Fee', fee > 0 ? `${MediSlotMoney.formatINR(fee)} · ${MediSlotStatus.label('PAYMENT', appointment.payment_status || 'INITIATED')}` : 'Free'],
-  ];
-  if (Number(appointment.refund_amount || 0) > 0) {
-    details.push(['Refund', MediSlotMoney.formatINR(appointment.refund_amount)]);
+  const refund = Number(appointment.refund_amount || 0);
+  const actions = [];
+  if (appointment.status === 'CONFIRMED' && new Date(normalizeDateTime(appointment.slot_start_utc)) > new Date()) {
+    actions.push({ label: 'Cancel appointment', tone: 'danger', onClick: () => cancelAppointment(appointment) });
+    if (canReschedule(appointment) && document.getElementById('rescheduleDialog')) {
+      actions.push({ label: 'Reschedule', tone: 'secondary', onClick: () => openRescheduleDialog(appointment) });
+    } else if (canReschedule(appointment)) {
+      actions.push({ label: 'Reschedule', tone: 'secondary', onClick: () => window.location.assign(`/patient/appointments?reschedule=${encodeURIComponent(appointment.id)}`) });
+    }
   }
-  body.replaceChildren(...details.map(([label, value]) => {
-    const row = document.createElement('div');
-    row.className = 'patient-detail-row';
-    const key = document.createElement('span');
-    key.textContent = label;
-    const content = document.createElement('strong');
-    content.textContent = value;
-    row.append(key, content);
-    return row;
-  }));
-  document.getElementById('appointmentDetailsDialog').showModal();
+  MediSlotDialog.details({
+    title: appointment.doctor_name || 'Appointment',
+    subtitle: formatVisitTime(appointment.slot_start_utc),
+    rows: [
+      ['Where', [appointment.hospital_name, appointment.hospital_city].filter(Boolean).join(', ')],
+      ['Visit', appointment.consultation_type || 'Consultation'],
+      ['Status', MediSlotStatus.badge('APPOINTMENT', appointment.status)],
+      ['Fee', fee > 0 ? `${MediSlotMoney.formatINR(fee, 0)} · ${MediSlotStatus.label('PAYMENT', appointment.payment_status || 'INITIATED')}` : 'Free'],
+      ['Refund', refund > 0 ? MediSlotMoney.formatINR(refund, 0) : ''],
+      ['Rescheduled', Number(appointment.reschedule_count || 0) ? `${appointment.reschedule_count} of ${MAX_RESCHEDULES} times` : ''],
+    ],
+    note: appointment.status === 'CONFIRMED' && fee > 0 ? 'Pay at the clinic on the day of your visit.' : '',
+    actions,
+  });
 }
 
 function initializePatientPayments() {
@@ -1039,10 +1038,6 @@ function initializePatientPayments() {
     document.getElementById(id).addEventListener('input', renderPatientPayments)
   );
   document.getElementById('refreshPatientPayments').addEventListener('click', loadPatientPayments);
-  const dialog = document.getElementById('patientPaymentDetailsDialog');
-  document.querySelectorAll('[data-close-payment-dialog]').forEach(button =>
-    button.addEventListener('click', () => dialog.close())
-  );
   loadPatientPayments();
 }
 
@@ -1129,30 +1124,22 @@ function renderPatientPayments() {
 }
 
 function showPaymentDetails(appointment) {
-  const body = document.getElementById('patientPaymentDetailsBody');
-  if (!body) return;
-  const details = [
-    ['Visit', `${appointment.consultation_type || 'Consultation'} · ${formatVisitTime(appointment.slot_start_utc)}`],
-    ['Doctor', appointment.doctor_name || 'Doctor'],
-    ['Where', [appointment.hospital_name, appointment.hospital_city].filter(Boolean).join(', ') || '—'],
-    ['Amount', MediSlotMoney.formatINR(appointment.fee_amount || 0)],
-    ['Status', MediSlotStatus.label('PAYMENT', appointment.payment_status || 'INITIATED')],
-    ['Paid by', 'At the clinic'],
-  ];
-  if (Number(appointment.refund_amount || 0) > 0) {
-    details.push(['Refund', MediSlotMoney.formatINR(appointment.refund_amount)]);
-  }
-  body.replaceChildren(...details.map(([label, value]) => {
-    const row = document.createElement('div');
-    row.className = 'patient-detail-row';
-    const key = document.createElement('span');
-    key.textContent = label;
-    const content = document.createElement('strong');
-    content.textContent = value;
-    row.append(key, content);
-    return row;
-  }));
-  document.getElementById('patientPaymentDetailsDialog').showModal();
+  const refund = Number(appointment.refund_amount || 0);
+  MediSlotDialog.details({
+    title: 'Payment',
+    subtitle: `${appointment.doctor_name || 'Doctor'} · ${formatVisitTime(appointment.slot_start_utc)}`,
+    rows: [
+      ['Visit', appointment.consultation_type || 'Consultation'],
+      ['Where', [appointment.hospital_name, appointment.hospital_city].filter(Boolean).join(', ')],
+      ['Amount', MediSlotMoney.formatINR(appointment.fee_amount || 0, 0)],
+      ['Status', String(appointment.status || '').startsWith('CANCELLED')
+        ? MediSlotStatus.badge('APPOINTMENT', appointment.status)
+        : MediSlotStatus.badge('PAYMENT', appointment.payment_status || 'INITIATED')],
+      ['Paid by', 'At the clinic'],
+      ['Refund', refund > 0 ? MediSlotMoney.formatINR(refund, 0) : ''],
+    ],
+    actions: [{ label: 'View appointment', tone: 'secondary', onClick: () => showAppointmentDetails(appointment) }],
+  });
 }
 
 async function fetchJson(url, options = {}) {
@@ -1348,6 +1335,14 @@ function renderWaitlistEntries(entries) {
     leave.className = 'btn btn-secondary btn-sm';
     leave.textContent = 'Leave';
     leave.addEventListener('click', async () => {
+      const ok = await MediSlotDialog.confirm({
+        title: 'Leave this waitlist?',
+        message: `You will lose your place for ${formatVisitTime(entry.slot_start)}.`,
+        confirmLabel: 'Leave waitlist',
+        cancelLabel: 'Stay',
+        tone: 'danger',
+      });
+      if (!ok) return;
       leave.disabled = true;
       try {
         await fetchJson('/api/patient/waitlists', {
@@ -1468,7 +1463,7 @@ async function confirmReschedule() {
     } else {
       showNotice(result.message || 'That time could not be confirmed. Your original appointment is unchanged.', 'warning');
     }
-    loadAppointments();
+    refreshCurrentPage();
   } catch (error) {
     message.textContent = error.message || 'Could not reschedule this appointment.';
     message.hidden = false;

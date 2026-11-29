@@ -2549,3 +2549,50 @@ a.auth-logo:hover {
     width: 100%;
   }
 }
+
+.view-hint {
+  margin: -0.25rem 0 0.9rem;
+}
+
+.modal-body .patient-inline-error {
+  margin-bottom: 0;
+}
+
+/* Shared confirm / details dialog ------------------------------------------ */
+.ms-dialog {
+  width: min(460px, calc(100% - 2rem));
+}
+
+.ms-dialog-subtitle {
+  margin-top: 0.2rem;
+  color: var(--text-muted);
+  font-size: 0.88rem;
+}
+
+.ms-dialog-message {
+  color: var(--text-muted);
+}
+
+.ms-detail-list .patient-detail-row strong {
+  max-width: 65%;
+  overflow-wrap: anywhere;
+}
+
+.patient-dialog-footer .btn-outline-danger {
+  margin-right: auto;
+}
+
+.form-control.is-invalid,
+.is-invalid {
+  border-color: var(--danger) !important;
+  box-shadow: 0 0 0 3px rgba(198, 40, 40, 0.15) !important;
+}
+
+.table tbody tr[data-row],
+.agenda-patient[data-row] {
+  cursor: pointer;
+}
+
+.agenda-patient[data-row]:hover {
+  background: var(--surface-3);
+}
