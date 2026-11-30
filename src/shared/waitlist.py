@@ -138,6 +138,14 @@ def join_waitlist(patient_id: str, slot_id: str) -> tuple[int, dict[str, Any]]:
     if count > 5:
         waitlist_table().delete_item(Key={"slot_ref": slot_id, "patient_id": patient_id})
         return 409, {"message": "A patient can join at most five waitlists."}
+    try:
+        publish_waitlist_email(
+            "WaitlistJoined", f"waitlist-joined#{patient_id}#{slot_id}#{joined_at}", patient_id,
+            slot_id, str(slot["consultation_type_id"]), str(slot["start_time"]),
+            "You have been added to the waitlist for this appointment slot.",
+        )
+    except Exception:
+        logger.exception("Waitlist entry was created but its email event failed.")
     return 201, {"message": "You joined the waitlist.", "joined_at": joined_at}
 
 
@@ -149,6 +157,17 @@ def remove_waitlist(patient_id: str, slot_id: str) -> tuple[int, dict[str, Any]]
     )
     if not response.get("Attributes"):
         return 404, {"message": "Waitlist entry not found."}
+    entry = response["Attributes"]
+    try:
+        publish_waitlist_email(
+            "WaitlistRemoved",
+            f"waitlist-removed#{patient_id}#{slot_id}#{entry.get('joined_at', '')}", patient_id,
+            slot_id, str(entry.get("consultation_type_id") or ""),
+            str(entry.get("slot_start") or ""),
+            "You have been removed from the waitlist for this appointment slot.",
+        )
+    except Exception:
+        logger.exception("Waitlist entry was removed but its email event failed.")
     return 200, {"message": "You left the waitlist.", "slot_id": slot_id}
 
 
@@ -211,11 +230,56 @@ def _live_offer_count(slot_id: str) -> int:
 
 def _patient_contact(patient_id: str) -> dict[str, Any] | None:
     rows = execute_query(
-        """SELECT u.user_id, u.email FROM patients p JOIN users u ON u.user_id = p.user_id
+        """SELECT u.user_id, u.email,
+                  CONCAT_WS(' ', p.first_name, p.last_name) AS name
+           FROM patients p JOIN users u ON u.user_id = p.user_id
            WHERE p.patient_id = %s AND u.is_active = TRUE LIMIT 1""",
         (patient_id,),
     )
     return rows[0] if rows else None
+
+
+def publish_waitlist_email(
+    detail_type: str,
+    event_key: str,
+    patient_id: str,
+    slot_id: str,
+    consultation_type_id: str,
+    appointment_datetime: str,
+    message: str,
+    *,
+    extra_detail: dict[str, Any] | None = None,
+) -> None:
+    contact = None
+    doctor_name = ""
+    try:
+        contact = _patient_contact(patient_id)
+        doctor_rows = execute_query(
+            """SELECT CONCAT_WS(' ', d.first_name, d.last_name) AS doctor_name
+               FROM consultation_types ct JOIN doctors d ON d.doctor_id = ct.doctor_id
+               WHERE ct.consultation_type_id = %s LIMIT 1""",
+            (consultation_type_id,),
+        ) if consultation_type_id else []
+        doctor_name = str(doctor_rows[0].get("doctor_name") or "") if doctor_rows else ""
+    except Exception:
+        logger.exception("Could not enrich waitlist event %s with contact details.", event_key)
+    detail = {
+        "event_key": event_key,
+        "appointment_id": slot_id,
+        "slot_id": slot_id,
+        "consultation_type_id": consultation_type_id,
+        "appointment_datetime": appointment_datetime,
+        "doctor_name": doctor_name,
+        "message": message,
+        "recipients": ([{
+            "user_id": str(contact["user_id"]),
+            "email": str(contact["email"]),
+            "name": str(contact.get("name") or ""),
+            "role": "patient",
+        }] if contact else []),
+    }
+    detail.update(extra_detail or {})
+    publish_domain_event(detail_type, detail, source="medislot.waitlist")
 
 
 def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -> dict[str, Any] | None:
@@ -276,14 +340,11 @@ def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -
         waitlist_table().delete_item(Key=entry_key)
         expires_iso = datetime.fromtimestamp(expires_at, timezone.utc).isoformat()
         try:
-            publish_domain_event("WaitlistOfferIssued", {
-                "event_key": offer["offer_id"],
-                "appointment_id": offer["offer_id"],
-                "consultation_type_id": offer["consultation_type_id"],
-                "appointment_datetime": offer["slot_start"],
-                "message": f"A seat opened up. Accept it in MediSlot before {expires_iso}.",
-                "recipients": [{"user_id": str(contact["user_id"]), "email": str(contact["email"]), "role": "patient"}],
-            }, source="medislot.waitlist")
+            publish_waitlist_email(
+                "WaitlistOfferIssued", offer["offer_id"], patient_id, slot_id,
+                offer["consultation_type_id"], offer["slot_start"],
+                f"A seat opened up. Accept it in MediSlot before {expires_iso}.",
+            )
         except Exception:
             logger.exception("Offer %s was created but its email event failed.", offer["offer_id"])
         return offer
@@ -314,9 +375,13 @@ def expire_waitlist_offers() -> int:
                 continue
             raise
         # The seat stays held; the promoter offers it to the next waiter or releases it.
-        publish_domain_event("WaitlistOfferExpired", {
-            "slot_id": str(offer["slot_ref"]), "seat_held": True,
-        }, source="medislot.waitlist")
+        publish_waitlist_email(
+            "WaitlistOfferExpired", f"{offer['offer_id']}#expired",
+            str(offer["patient_id"]), str(offer["slot_ref"]),
+            str(offer["consultation_type_id"]), str(offer["slot_start"]),
+            "Your waitlist offer expired before it was accepted.",
+            extra_detail={"seat_held": True},
+        )
         processed += 1
     return processed
 
@@ -404,12 +469,13 @@ def accept_waitlist_offer(patient_id: str, offer_id: str) -> tuple[int, dict[str
     try:
         publish_appointment_notification(
             appointment_id=appointment_id,
-            event_type="APPOINTMENT_BOOKED",
+            event_type="WAITLIST_OFFER_ACCEPTED",
             patient_id=patient_id,
             consultation_type_id=str(offer["consultation_type_id"]),
             appointment_datetime=start,
-            message="Your waitlist offer was accepted and the appointment is confirmed.",
+            message="Your waitlist offer was accepted and your appointment is confirmed.",
             patient_only=True,
+            event_key=f"{offer_id}#accepted",
         )
     except Exception:
         logger.exception("Offer %s accepted but the booking event failed.", offer_id)

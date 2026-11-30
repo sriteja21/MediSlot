@@ -816,6 +816,22 @@ def get_connection():
     """Create a database connection using the shared database helper."""
  
     return get_database_connection()
+
+
+def _subscribe_email_notifications(user_id: str, email: str) -> None:
+    topic_arn = os.environ.get("SNS_NOTIFICATION_TOPIC_ARN", "").strip()
+    if not topic_arn:
+        raise RuntimeError("SNS_NOTIFICATION_TOPIC_ARN is not configured.")
+    sns = boto3.client("sns", region_name=os.environ.get("AWS_REGION", "ap-south-1"))
+    sns.subscribe(
+        TopicArn=topic_arn,
+        Protocol="email",
+        Endpoint=email,
+        Attributes={
+            "FilterPolicy": json.dumps({"user_id": [str(user_id)]}),
+            "FilterPolicyScope": "MessageAttributes",
+        },
+    )
  
  
 # ============================================================
@@ -948,6 +964,12 @@ def register_user(
                 )
  
         connection.commit()
+
+        try:
+            _subscribe_email_notifications(user_id, email)
+        except Exception:
+            # Registration is committed already; SNS confirmation is a separate step.
+            logger.exception("Account created but SNS email subscription could not be started. user_id=%s", user_id)
  
         logger.info(
             "User registration succeeded. role=%s user_id=%s",

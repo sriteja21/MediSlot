@@ -16,7 +16,12 @@ DETAIL_TYPES = {
     "APPOINTMENT_CANCELLED_BY_PATIENT": "AppointmentCancelledByPatient",
     "APPOINTMENT_CANCELLED_BY_DOCTOR": "AppointmentCancelledByDoctor",
     "APPOINTMENT_RESCHEDULED": "AppointmentRescheduled",
+    "APPOINTMENT_COMPLETED": "AppointmentCompleted",
+    "WAITLIST_OFFER_ACCEPTED": "WaitlistOfferAccepted",
     "WAITLIST_OFFER_ISSUED": "WaitlistOfferIssued",
+    "WAITLIST_OFFER_EXPIRED": "WaitlistOfferExpired",
+    "WAITLIST_JOINED": "WaitlistJoined",
+    "WAITLIST_REMOVED": "WaitlistRemoved",
     "REMINDER_24H": "AppointmentReminder24h",
     "REMINDER_2H": "AppointmentReminder2h",
     "NO_SHOW": "AppointmentNoShow",
@@ -62,7 +67,8 @@ def publish_appointment_notification(
 
     rows = execute_query(
         """
-        SELECT pu.user_id AS patient_user_id, pu.email AS patient_email,
+         SELECT pu.user_id AS patient_user_id, pu.email AS patient_email,
+             CONCAT_WS(' ', p.first_name, p.last_name) AS patient_name,
                du.user_id AS doctor_user_id, du.email AS doctor_email,
                CONCAT_WS(' ', d.first_name, d.last_name) AS doctor_name
         FROM patients p
@@ -83,12 +89,14 @@ def publish_appointment_notification(
     recipients = [{
         "user_id": str(contacts["patient_user_id"]),
         "email": str(contacts["patient_email"]),
+        "name": str(contacts["patient_name"] or ""),
         "role": "patient",
     }]
     if not patient_only:
         recipients.append({
             "user_id": str(contacts["doctor_user_id"]),
             "email": str(contacts["doctor_email"]),
+            "name": str(contacts["doctor_name"] or ""),
             "role": "doctor",
         })
 

@@ -125,6 +125,15 @@ Resources:
                   StringEquals:
                     kms:ViaService: !Sub "ssm.${Region}.${AWS::URLSuffix}"
 
+        - PolicyName: !Sub "MediSlot-AuthSNSSubscriptions-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SubscribeNewAccountsToNotifications
+                Effect: Allow
+                Action: sns:Subscribe
+                Resource: !Sub "arn:${AWS::Partition}:sns:${Region}:${AWS::AccountId}:MediSlot-Notifications-${Environment}"
+
         # Authentication needs refresh-token operations.
         # TransactWriteItems supports atomic token rotation when
         # the application uses DynamoDB transactions.

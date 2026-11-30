@@ -33,11 +33,6 @@ Parameters:
       Name of the SSM parameter containing the database credentials.
     Default: /MediSlot/dev/database/application-credentials
 
-  SESFromEmail:
-    Type: String
-    Description: Verified SES sender address used for patient and doctor email.
-    Default: ""
-
   EnableFaultInjection:
     Type: String
     Description: Enables only test fault injection for reschedule compensation tests.
@@ -264,6 +259,10 @@ Resources:
 
           - Fn::ImportValue:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
+
+      Environment:
+        Variables:
+          SNS_NOTIFICATION_TOPIC_ARN: !Ref MediSlotNotificationTopic
 
       Events:
 
@@ -979,6 +978,12 @@ Resources:
     Properties:
       Name: !Sub "MediSlot-Events-${Environment}"
 
+  MediSlotNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "MediSlot-Notifications-${Environment}"
+      DisplayName: MediSlot appointment notifications
+
   NotificationEventsDlq:
     Type: AWS::SQS::Queue
     Properties:
@@ -1008,7 +1013,12 @@ Resources:
           - AppointmentCancelledByPatient
           - AppointmentCancelledByDoctor
           - AppointmentRescheduled
+          - AppointmentCompleted
           - WaitlistOfferIssued
+          - WaitlistOfferExpired
+          - WaitlistOfferAccepted
+          - WaitlistJoined
+          - WaitlistRemoved
           - AppointmentReminder24h
           - AppointmentReminder2h
           - AppointmentNoShow
@@ -1385,13 +1395,13 @@ Resources:
                 Resource:
                   Fn::ImportValue:
                     !Sub "MediSlot-NotificationsTableArn-${Environment}"
-        - PolicyName: !Sub "MediSlot-NotificationDispatcherEmail-${Environment}"
+        - PolicyName: !Sub "MediSlot-NotificationDispatcherSNS-${Environment}"
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
               - Effect: Allow
-                Action: ses:SendEmail
-                Resource: "*"
+                Action: sns:Publish
+                Resource: !Ref MediSlotNotificationTopic
 
   MediSlotNotificationDispatcher:
     Type: AWS::Serverless::Function
@@ -1410,7 +1420,7 @@ Resources:
           NOTIFICATIONS_TABLE:
             Fn::ImportValue:
               !Sub "MediSlot-NotificationsTableName-${Environment}"
-          SES_FROM_EMAIL: !Ref SESFromEmail
+          SNS_NOTIFICATION_TOPIC_ARN: !Ref MediSlotNotificationTopic
       Events:
         NotificationQueue:
           Type: SQS
