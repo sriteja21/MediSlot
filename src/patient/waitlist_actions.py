@@ -31,6 +31,10 @@ from shared.waitlist import (
 logger = logging.getLogger(__name__)
 
 
+class WaitlistAppointmentLimitReached(Exception):
+    """Raised when accepting an offer would exceed the per-doctor booking limit."""
+
+
 def join_waitlist(patient_id: str, slot_id: str) -> tuple[int, dict[str, Any]]:
     slot = get_slot_by_id(slot_id)
     state = slot_availability_state(slot)
@@ -171,6 +175,33 @@ def accept_waitlist_offer(patient_id: str, offer_id: str) -> tuple[int, dict[str
         with database_transaction() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
+                    """
+                    SELECT patient_id
+                    FROM patients
+                    WHERE patient_id = %s
+                    FOR UPDATE
+                    """,
+                    (patient_id,),
+                )
+                if not cursor.fetchone():
+                    raise RuntimeError("Patient account was not found.")
+
+                cursor.execute(
+                    """
+                    SELECT COUNT(*) AS active_count
+                    FROM appointments
+                    WHERE patient_id = %s
+                      AND doctor_id = %s
+                      AND appointment_status IN ('PENDING', 'CONFIRMED')
+                      AND appointment_datetime > UTC_TIMESTAMP(3)
+                    """,
+                    (patient_id, str(slot["doctor_id"])),
+                )
+                active_appointments = int(cursor.fetchone()["active_count"])
+                if active_appointments >= 3:
+                    raise WaitlistAppointmentLimitReached
+
+                cursor.execute(
                     "SELECT fee FROM consultation_types WHERE consultation_type_id = %s LIMIT 1",
                     (offer["consultation_type_id"],),
                 )
@@ -191,6 +222,12 @@ def accept_waitlist_offer(patient_id: str, offer_id: str) -> tuple[int, dict[str
                     appointment_id=appointment_id,
                     fee=consultation["fee"],
                 )
+    except WaitlistAppointmentLimitReached:
+        convert_booked_seat_to_hold(slot)
+        _restore_offer(offer)
+        return 409, {
+            "message": "You can have at most three active appointments with the same doctor."
+        }
     except Exception:
         logger.exception("Waitlist offer acceptance failed for %s.", offer_id)
         # Undo: the seat goes back to held and the offer is live again, so the

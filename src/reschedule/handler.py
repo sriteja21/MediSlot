@@ -61,12 +61,20 @@ def validate(data: dict[str, Any]) -> dict[str, Any]:
 
     new_start = _utc(data["new_datetime"])
     new_type = str(data["new_consultation_type_id"])
-    if new_start == original and new_type == str(appt["consultation_type_id"]):
+    original_type = str(appt["consultation_type_id"])
+    if new_type != original_type:
+        raise RescheduleRejected("Consultation type cannot be changed while rescheduling")
+    if new_start == original:
         raise RescheduleRejected("The new slot is the same as the current one")
     target_id = slot_id_for_datetime(new_type, new_start)
     target_sk = slot_sk_for(new_type, new_start)
     target = get_slot_by_key(str(appt["doctor_id"]), target_sk)
-    if not target or str(target.get("doctor_id")) != str(appt["doctor_id"]) or not target.get("is_active"):
+    if (
+        not target
+        or str(target.get("doctor_id")) != str(appt["doctor_id"])
+        or str(target.get("consultation_type_id")) != original_type
+        or not target.get("is_active")
+    ):
         raise RescheduleRejected("Target slot is not available for the same doctor")
     if new_start <= datetime.now(timezone.utc):
         raise RescheduleRejected("Target slot is in the past")
@@ -81,7 +89,7 @@ def validate(data: dict[str, Any]) -> dict[str, Any]:
     return {
         "doctor_id": str(appt["doctor_id"]),
         "original_datetime": original.isoformat(),
-        "original_consultation_type_id": str(appt["consultation_type_id"]),
+        "original_consultation_type_id": original_type,
         "target_slot_id": target_id,
         "target_doctor_id": str(appt["doctor_id"]),
         "target_slot_sk": target_sk,

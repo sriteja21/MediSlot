@@ -359,6 +359,18 @@ def _create_or_recover_appointment(
         with connection.cursor() as cursor:
             cursor.execute(
                 """
+                SELECT patient_id
+                FROM patients
+                WHERE patient_id = %s
+                FOR UPDATE
+                """,
+                (request["patient_id"],),
+            )
+            if not cursor.fetchone():
+                raise ExistingAppointmentError("Patient account was not found.")
+
+            cursor.execute(
+                """
                 SELECT appointment_id, appointment_status
                 FROM appointments
                 WHERE appointment_id = %s
@@ -368,18 +380,6 @@ def _create_or_recover_appointment(
             )
             existing = cursor.fetchone()
             if not existing:
-                cursor.execute(
-                    """
-                    SELECT patient_id
-                    FROM patients
-                    WHERE patient_id = %s
-                    FOR UPDATE
-                    """,
-                    (request["patient_id"],),
-                )
-                if not cursor.fetchone():
-                    raise ExistingAppointmentError("Patient account was not found.")
-
                 cursor.execute(
                     """
                     SELECT a.appointment_id

@@ -1432,13 +1432,15 @@ async function loadRescheduleSlots() {
     doctor_id: rescheduleAppointment.doctor_id,
     from: today,
     to: addCalendarDays(today, 27),
+    consultation_type_id: rescheduleAppointment.consultation_type_id,
   });
   try {
     const data = await fetchJson(`/api/slots?${params}`);
     const current = new Date(normalizeDateTime(rescheduleAppointment.slot_start_utc)).getTime();
     const slots = (data.slots || []).filter(slot => {
       const start = new Date(normalizeDateTime(slot.start_time)).getTime();
-      return Number(slot.free_seats) > 0 && start !== current && start > Date.now() + 3600 * 1000;
+      return slot.consultation_type_id === rescheduleAppointment.consultation_type_id
+        && Number(slot.free_seats) > 0 && start !== current && start > Date.now() + 3600 * 1000;
     }).slice(0, 40);
     if (!slots.length) {
       list.innerHTML = '<div class="patient-empty">No other open times in the next four weeks.</div>';
@@ -1522,4 +1524,3 @@ document.addEventListener('DOMContentLoaded', () => {
     button.addEventListener('click', () => dialog.close())
   );
 });
-

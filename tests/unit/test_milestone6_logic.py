@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+from datetime import timedelta
 from unittest import mock
 
 import pytest
@@ -106,6 +107,59 @@ def test_reschedule_steps_receive_validate_context():
     assert seen["appointment_id"] == "a1" and seen["target_slot_id"] == "ct#1"
 
 
+def test_reschedule_rejects_consultation_type_change():
+    original = {
+        "appointment_id": "a1",
+        "patient_id": "p1",
+        "doctor_id": "d1",
+        "consultation_type_id": "ct1",
+        "appointment_datetime": reschedule.datetime.now(reschedule.timezone.utc)
+        + timedelta(days=7),
+        "appointment_status": "CONFIRMED",
+        "reschedule_count": 0,
+    }
+    with mock.patch.object(reschedule, "execute_query", return_value=[original]), \
+         mock.patch.object(reschedule, "get_slot_by_key") as get_slot:
+        with pytest.raises(reschedule.RescheduleRejected, match="Consultation type cannot be changed"):
+            reschedule.validate({
+                "appointment_id": "a1",
+                "patient_id": "p1",
+                "new_datetime": (reschedule.datetime.now(reschedule.timezone.utc)
+                                 + timedelta(days=3)).isoformat(),
+                "new_consultation_type_id": "ct2",
+            })
+    get_slot.assert_not_called()
+
+
+def test_reschedule_validation_uses_same_consultation_type():
+    now = reschedule.datetime.now(reschedule.timezone.utc)
+    original = {
+        "appointment_id": "a1",
+        "patient_id": "p1",
+        "doctor_id": "d1",
+        "consultation_type_id": "ct1",
+        "appointment_datetime": now + timedelta(days=7),
+        "appointment_status": "CONFIRMED",
+        "reschedule_count": 0,
+    }
+    new_start = now + timedelta(days=3)
+    target = {
+        "doctor_id": "d1",
+        "consultation_type_id": "ct1",
+        "is_active": True,
+    }
+    with mock.patch.object(reschedule, "execute_query", side_effect=[[original], []]), \
+         mock.patch.object(reschedule, "get_slot_by_key", return_value=target):
+        context = reschedule.validate({
+            "appointment_id": "a1",
+            "patient_id": "p1",
+            "new_datetime": new_start.isoformat(),
+            "new_consultation_type_id": "ct1",
+        })
+    assert context["new_consultation_type_id"] == "ct1"
+    assert context["original_consultation_type_id"] == "ct1"
+
+
 def test_reschedule_names_are_unique_and_status_accepts_legacy_names():
     appointment_id = "12345678-1234-1234-1234-123456789abc"
     with mock.patch.object(appointment.uuid, "uuid4", return_value=mock.Mock(hex="deadbeef")):
@@ -206,6 +260,84 @@ def test_patient_cannot_wait_for_a_slot_they_booked():
     table.assert_not_called()
 
 
+def _waitlist_acceptance_context(active_appointments):
+    offer = {
+        "slot_ref": "ct#1",
+        "patient_id": "p1",
+        "doctor_id": "d1",
+        "slot_sk": "1#ct",
+        "offer_id": "offer-1",
+        "consultation_type_id": "ct",
+    }
+    slot = {
+        "doctor_id": "d1",
+        "slot_sk": "1#ct",
+        "slot_id": "ct#1",
+        "start_time": "2026-12-10T10:00:00Z",
+    }
+    cursor = mock.MagicMock()
+    cursor.fetchone.side_effect = [
+        {"patient_id": "p1"},
+        {"active_count": active_appointments},
+        {"fee": 100},
+    ]
+    connection = mock.MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    transaction = mock.MagicMock()
+    transaction.__enter__.return_value = connection
+    transaction.__exit__.return_value = False
+    return offer, slot, cursor, transaction
+
+
+def test_waitlist_offer_acceptance_enforces_three_active_appointments():
+    offer, slot, cursor, transaction = _waitlist_acceptance_context(3)
+    offer_table = mock.Mock()
+    with mock.patch.object(patient_waitlist, "query_all_items", return_value=[offer]), \
+         mock.patch.object(patient_waitlist, "waitlist_offer_table", return_value=offer_table), \
+         mock.patch.object(patient_waitlist, "get_slot_by_key", return_value=slot), \
+         mock.patch.object(patient_waitlist, "convert_held_seat_to_booked"), \
+         mock.patch.object(patient_waitlist, "convert_booked_seat_to_hold") as restore_hold, \
+         mock.patch.object(patient_waitlist, "database_transaction", return_value=transaction), \
+         mock.patch.object(patient_waitlist, "_restore_offer") as restore_offer, \
+         mock.patch.object(patient_waitlist, "publish_appointment_notification"):
+        status, body = patient_waitlist.accept_waitlist_offer("p1", "offer-1")
+
+    assert status == 409
+    assert "at most three active appointments" in body["message"]
+    assert "FROM patients" in cursor.execute.call_args_list[0].args[0]
+    assert "FOR UPDATE" in cursor.execute.call_args_list[0].args[0]
+    assert cursor.execute.call_args_list[0].args[1] == ("p1",)
+    assert "SELECT COUNT(*) AS active_count" in cursor.execute.call_args_list[1].args[0]
+    assert cursor.execute.call_args_list[1].args[1] == ("p1", "d1")
+    restore_hold.assert_called_once_with(slot)
+    restore_offer.assert_called_once_with(offer)
+    assert cursor.execute.call_count == 2
+
+
+def test_waitlist_offer_acceptance_allows_fewer_than_three_active_appointments():
+    offer, slot, cursor, transaction = _waitlist_acceptance_context(2)
+    offer_table = mock.Mock()
+    with mock.patch.object(patient_waitlist, "query_all_items", return_value=[offer]), \
+         mock.patch.object(patient_waitlist, "waitlist_offer_table", return_value=offer_table), \
+         mock.patch.object(patient_waitlist, "get_slot_by_key", return_value=slot), \
+         mock.patch.object(patient_waitlist, "convert_held_seat_to_booked"), \
+         mock.patch.object(patient_waitlist, "convert_booked_seat_to_hold") as restore_hold, \
+         mock.patch.object(patient_waitlist, "database_transaction", return_value=transaction), \
+         mock.patch.object(patient_waitlist, "_restore_offer") as restore_offer, \
+         mock.patch.object(patient_waitlist, "publish_appointment_notification"), \
+         mock.patch.object(patient_waitlist, "record"):
+        status, body = patient_waitlist.accept_waitlist_offer("p1", "offer-1")
+
+    assert status == 201
+    assert body["status"] == "CONFIRMED"
+    assert cursor.execute.call_count == 5
+    assert "FOR UPDATE" in cursor.execute.call_args_list[0].args[0]
+    assert "SELECT COUNT(*) AS active_count" in cursor.execute.call_args_list[1].args[0]
+    assert "SELECT fee FROM consultation_types" in cursor.execute.call_args_list[2].args[0]
+    restore_hold.assert_not_called()
+    restore_offer.assert_not_called()
+
+
 def test_promoter_skips_a_waiter_who_already_holds_the_slot():
     slot = {"slot_id": "ct#1", "start_time": "2026-12-04T05:30:00Z", "consultation_type_id": "ct", "held_count": 1}
     queue = [{"patient_id": "p1", "expires_at": 9999999999}]
@@ -247,7 +379,9 @@ def test_release_target_phase_metrics():
         reschedule.release_target({**ctx, "phase": "after_revert"})
         reschedule.release_target({**ctx, "phase": "after_move_failure"})
         reschedule.release_target({**ctx, "phase": None})
-    assert [call.args[0] for call in metric.call_args_list] == ["ReschedulesCompensated", "CompensationPathEntries"]
+    assert [call.args[0] for call in metric.call_args_list] == [
+        "ReschedulesCompensated", "CompensationPathEntries"
+    ]
 
 
 def test_seat_handed_to_waitlist_counts_as_held():
