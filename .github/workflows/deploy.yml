@@ -725,10 +725,23 @@ jobs:
             echo "::error::Set the ALARM_EMAIL environment secret; alarms are delivered to it through SNS."
             exit 1
           fi
+          # The template is over CloudFormation's 51,200-byte inline limit, so it
+          # is uploaded to the existing private reports bucket first.
+          REPORTS_BUCKET="$(aws cloudformation describe-stacks \
+            --stack-name "MediSlot-Data-${ENVIRONMENT}" \
+            --region "$AWS_REGION" \
+            --query "Stacks[0].Outputs[?OutputKey=='ReportsBucketName'].OutputValue | [0]" \
+            --output text)"
+          if [[ -z "$REPORTS_BUCKET" || "$REPORTS_BUCKET" == "None" ]]; then
+            echo "::error::Could not resolve the reports bucket for ${ENVIRONMENT}."
+            exit 1
+          fi
           aws cloudformation deploy \
             --template-file "$MONITORING_TEMPLATE" \
             --stack-name "MediSlot-Monitoring-${ENVIRONMENT}" \
             --region "$AWS_REGION" \
+            --s3-bucket "$REPORTS_BUCKET" \
+            --s3-prefix "cloudformation/MediSlot-Monitoring-${ENVIRONMENT}" \
             --no-fail-on-empty-changeset \
             --parameter-overrides \
               Environment="$ENVIRONMENT" \
