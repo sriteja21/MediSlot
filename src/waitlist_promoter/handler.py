@@ -17,10 +17,15 @@ from botocore.exceptions import ClientError
 
 from read_api.service import get_slot_by_id, get_slots_table, release_slot_seat, slot_table_key
 from shared.config import get_ssm_parameter
-from shared.database import execute_query
 from shared.metrics import emit_metric
-from shared.notifications import publish_domain_event
-from shared.waitlist import patient_holds_slot, query_all_items, waitlist_offer_table, waitlist_table
+from shared.waitlist import (
+    patient_contact,
+    patient_holds_slot,
+    publish_waitlist_email,
+    query_all_items,
+    waitlist_offer_table,
+    waitlist_table,
+)
 from shared.observability import instrument, record as record_metric
 
 logger = logging.getLogger(__name__)
@@ -64,15 +69,6 @@ def _live_offer_count(slot_id: str) -> int:
     return sum(1 for offer in offers if offer.get("status") == "OPEN" and offer.get("live_shard"))
 
 
-def _patient_contact(patient_id: str) -> dict[str, Any] | None:
-    rows = execute_query(
-        """SELECT u.user_id, u.email FROM patients p JOIN users u ON u.user_id = p.user_id
-           WHERE p.patient_id = %s AND u.is_active = TRUE LIMIT 1""",
-        (patient_id,),
-    )
-    return rows[0] if rows else None
-
-
 def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -> dict[str, Any] | None:
     """Offer one held seat to the earliest waiter.
 
@@ -98,7 +94,7 @@ def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -
         patient_id = str(entry["patient_id"])
         entry_key = {"slot_ref": slot_id, "patient_id": patient_id}
         now = int(time.time())
-        contact = _patient_contact(patient_id)
+        contact = patient_contact(patient_id)
         # Skip anyone who expired, closed their account, or already holds this slot.
         if int(entry.get("expires_at") or 0) <= now or not contact or patient_holds_slot(patient_id, slot):
             waitlist_table().delete_item(Key=entry_key)
@@ -133,14 +129,11 @@ def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -
         waitlist_table().delete_item(Key=entry_key)
         expires_iso = datetime.fromtimestamp(expires_at, timezone.utc).isoformat()
         try:
-            publish_domain_event("WaitlistOfferIssued", {
-                "event_key": offer["offer_id"],
-                "appointment_id": offer["offer_id"],
-                "consultation_type_id": offer["consultation_type_id"],
-                "appointment_datetime": offer["slot_start"],
-                "message": f"A seat opened up. Accept it in MediSlot before {expires_iso}.",
-                "recipients": [{"user_id": str(contact["user_id"]), "email": str(contact["email"]), "role": "patient"}],
-            }, source="medislot.waitlist")
+            publish_waitlist_email(
+                "WaitlistOfferIssued", offer["offer_id"], patient_id, slot_id,
+                offer["consultation_type_id"], offer["slot_start"],
+                f"A seat opened up. Accept it in MediSlot before {expires_iso}.",
+            )
         except Exception:
             logger.exception("Offer %s was created but its email event failed.", offer["offer_id"])
         return offer

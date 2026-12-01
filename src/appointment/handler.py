@@ -194,6 +194,7 @@ def complete_appointment(appointment_id: str, doctor_id: str) -> tuple[int, dict
         "WHERE appointment_id = %s AND payment_status = 'INITIATED'",
     )
     record("AppointmentsCompleted")
+    _notify(appt, "APPOINTMENT_COMPLETED", "Your appointment has been marked as completed.")
     return 200, {"appointment_id": appointment_id, "status": "COMPLETED"}
 
 

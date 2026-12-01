@@ -11,8 +11,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from shared.metrics import emit_metric
-from shared.notifications import publish_domain_event
-from shared.waitlist import query_all_items, waitlist_offer_table
+from shared.waitlist import publish_waitlist_email, query_all_items, waitlist_offer_table
 from shared.observability import instrument
 
 
@@ -38,9 +37,13 @@ def expire_waitlist_offers() -> int:
                 continue
             raise
         # The seat stays held; the promoter offers it to the next waiter or releases it.
-        publish_domain_event("WaitlistOfferExpired", {
-            "slot_id": str(offer["slot_ref"]), "seat_held": True,
-        }, source="medislot.waitlist")
+        publish_waitlist_email(
+            "WaitlistOfferExpired", f"{offer['offer_id']}#expired",
+            str(offer["patient_id"]), str(offer["slot_ref"]),
+            str(offer["consultation_type_id"]), str(offer["slot_start"]),
+            "Your waitlist offer expired before it was accepted.",
+            extra_detail={"seat_held": True},
+        )
         processed += 1
     return processed
 

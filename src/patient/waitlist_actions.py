@@ -18,7 +18,13 @@ from read_api.service import (
 from shared.database import database_transaction
 from shared.notifications import publish_appointment_notification
 from shared.observability import record
-from shared.waitlist import patient_holds_slot, query_all_items, waitlist_offer_table, waitlist_table
+from shared.waitlist import (
+    patient_holds_slot,
+    publish_waitlist_email,
+    query_all_items,
+    waitlist_offer_table,
+    waitlist_table,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +68,14 @@ def join_waitlist(patient_id: str, slot_id: str) -> tuple[int, dict[str, Any]]:
     if count > 5:
         waitlist_table().delete_item(Key={"slot_ref": slot_id, "patient_id": patient_id})
         return 409, {"message": "A patient can join at most five waitlists."}
+    try:
+        publish_waitlist_email(
+            "WaitlistJoined", f"waitlist-joined#{patient_id}#{slot_id}#{joined_at}", patient_id,
+            slot_id, str(slot["consultation_type_id"]), str(slot["start_time"]),
+            "You have been added to the waitlist for this appointment slot.",
+        )
+    except Exception:
+        logger.exception("Waitlist entry was created but its email event failed.")
     return 201, {"message": "You joined the waitlist.", "joined_at": joined_at}
 
 
@@ -73,6 +87,17 @@ def remove_waitlist(patient_id: str, slot_id: str) -> tuple[int, dict[str, Any]]
     )
     if not response.get("Attributes"):
         return 404, {"message": "Waitlist entry not found."}
+    entry = response["Attributes"]
+    try:
+        publish_waitlist_email(
+            "WaitlistRemoved",
+            f"waitlist-removed#{patient_id}#{slot_id}#{entry.get('joined_at', '')}", patient_id,
+            slot_id, str(entry.get("consultation_type_id") or ""),
+            str(entry.get("slot_start") or ""),
+            "You have been removed from the waitlist for this appointment slot.",
+        )
+    except Exception:
+        logger.exception("Waitlist entry was removed but its email event failed.")
     return 200, {"message": "You left the waitlist.", "slot_id": slot_id}
 
 
@@ -176,12 +201,13 @@ def accept_waitlist_offer(patient_id: str, offer_id: str) -> tuple[int, dict[str
     try:
         publish_appointment_notification(
             appointment_id=appointment_id,
-            event_type="APPOINTMENT_BOOKED",
+            event_type="WAITLIST_OFFER_ACCEPTED",
             patient_id=patient_id,
             consultation_type_id=str(offer["consultation_type_id"]),
             appointment_datetime=start,
-            message="Your waitlist offer was accepted and the appointment is confirmed.",
+            message="Your waitlist offer was accepted and your appointment is confirmed.",
             patient_only=True,
+            event_key=f"{offer_id}#accepted",
         )
     except Exception:
         logger.exception("Offer %s accepted but the booking event failed.", offer_id)

@@ -3,6 +3,8 @@
 - Table access and paging: patient, promoter, sweeper, appointment, reschedule.
 - hand_over_freed_seat / has_waiters: appointment (cancel) and reschedule (release).
 - patient_holds_slot: patient (join rule) and promoter (skip rule).
+- publish_waitlist_email / patient_contact: patient (join, leave), promoter
+  (offer), sweeper (expiry).
 
 Everything owned by a single Lambda lives with that Lambda.
 """
@@ -98,3 +100,57 @@ def hand_over_freed_seat(slot: dict[str, Any]) -> None:
         # caller would otherwise free the same seat twice.
         logger.exception("SlotSeatFreed publish failed; releasing hold on %s.", slot_id)
         release_slot_seat(slot, held=True)
+
+
+def patient_contact(patient_id: str) -> dict[str, Any] | None:
+    rows = execute_query(
+        """SELECT u.user_id, u.email,
+                  CONCAT_WS(' ', p.first_name, p.last_name) AS name
+           FROM patients p JOIN users u ON u.user_id = p.user_id
+           WHERE p.patient_id = %s AND u.is_active = TRUE LIMIT 1""",
+        (patient_id,),
+    )
+    return rows[0] if rows else None
+
+
+def publish_waitlist_email(
+    detail_type: str,
+    event_key: str,
+    patient_id: str,
+    slot_id: str,
+    consultation_type_id: str,
+    appointment_datetime: str,
+    message: str,
+    *,
+    extra_detail: dict[str, Any] | None = None,
+) -> None:
+    contact = None
+    doctor_name = ""
+    try:
+        contact = patient_contact(patient_id)
+        doctor_rows = execute_query(
+            """SELECT CONCAT_WS(' ', d.first_name, d.last_name) AS doctor_name
+               FROM consultation_types ct JOIN doctors d ON d.doctor_id = ct.doctor_id
+               WHERE ct.consultation_type_id = %s LIMIT 1""",
+            (consultation_type_id,),
+        ) if consultation_type_id else []
+        doctor_name = str(doctor_rows[0].get("doctor_name") or "") if doctor_rows else ""
+    except Exception:
+        logger.exception("Could not enrich waitlist event %s with contact details.", event_key)
+    detail = {
+        "event_key": event_key,
+        "appointment_id": slot_id,
+        "slot_id": slot_id,
+        "consultation_type_id": consultation_type_id,
+        "appointment_datetime": appointment_datetime,
+        "doctor_name": doctor_name,
+        "message": message,
+        "recipients": ([{
+            "user_id": str(contact["user_id"]),
+            "email": str(contact["email"]),
+            "name": str(contact.get("name") or ""),
+            "role": "patient",
+        }] if contact else []),
+    }
+    detail.update(extra_detail or {})
+    publish_domain_event(detail_type, detail, source="medislot.waitlist")

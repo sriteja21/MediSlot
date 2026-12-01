@@ -38,35 +38,57 @@ def test_dispatcher_builds_one_notification_per_recipient():
         {"user_id": "d1", "email": "d@x", "role": "doctor"},
     ]))
     assert [n["notification_id"] for n in notes] == ["appt-1#AppointmentBooked#p1", "appt-1#AppointmentBooked#d1"]
-    assert notes[0]["subject"] == "MediSlot: Appointment confirmed"
+    assert notes[0]["subject"] == "MediSlot | Appointment confirmed"
+    assert notes[0]["message"].startswith("Hello there,\n\nHi")
+    assert "APPOINTMENT DETAILS" in notes[0]["message"]
+    assert not notes[0]["message"].startswith("{")
 
 
-def test_dispatcher_skips_already_sent_rows():
-    with mock.patch.object(dispatcher, "_persist_pending", return_value={"status": "SENT"}), \
-         mock.patch.object(dispatcher, "_send_email") as send:
+def test_dispatcher_skips_already_published_rows():
+    with mock.patch.object(dispatcher, "_persist_pending", return_value={"status": "PUBLISHED"}), \
+         mock.patch.object(dispatcher, "_publish_email") as publish:
         result = dispatcher.lambda_handler({"Records": [_record("AppointmentBooked", [
             {"user_id": "p1", "email": "p@x", "role": "patient"}])]}, None)
-    send.assert_not_called()
+    publish.assert_not_called()
     assert result == {"batchItemFailures": []}
 
 
-def test_dispatcher_marks_rejected_recipient_undeliverable_without_retry():
+def test_dispatcher_publishes_to_sns_with_user_filter(monkeypatch):
+    monkeypatch.setenv("SNS_NOTIFICATION_TOPIC_ARN", "arn:aws:sns:ap-south-1:123456789012:MediSlot")
+    client = mock.Mock()
+    with mock.patch.object(dispatcher, "_sns_client", return_value=client):
+        dispatcher._publish_email({
+            "recipient_user_id": "patient-1",
+            "subject": "MediSlot | Appointment confirmed",
+            "message": "Hello Alex,\n\nYour appointment is confirmed.",
+        })
+    client.publish.assert_called_once_with(
+        TopicArn="arn:aws:sns:ap-south-1:123456789012:MediSlot",
+        Subject="MediSlot | Appointment confirmed",
+        Message="Hello Alex,\n\nYour appointment is confirmed.",
+        MessageAttributes={
+            "user_id": {"DataType": "String", "StringValue": "patient-1"},
+        },
+    )
+
+
+def test_dispatcher_retries_sns_publish_failures():
     from botocore.exceptions import ClientError
-    rejected = ClientError({"Error": {"Code": "MessageRejected"}}, "SendEmail")
+    denied = ClientError({"Error": {"Code": "AuthorizationError"}}, "Publish")
     with mock.patch.object(dispatcher, "_persist_pending", return_value={"status": "PENDING"}), \
-         mock.patch.object(dispatcher, "_send_email", side_effect=rejected), \
+         mock.patch.object(dispatcher, "_publish_email", side_effect=denied), \
          mock.patch.object(dispatcher, "_set_status") as set_status:
         result = dispatcher.lambda_handler({"Records": [_record("AppointmentBooked", [
             {"user_id": "p1", "email": "p@x", "role": "patient"}])]}, None)
-    assert set_status.call_args[0][1] == "UNDELIVERABLE"
-    assert result == {"batchItemFailures": []}
+    assert set_status.call_args[0][1] == "FAILED"
+    assert result == {"batchItemFailures": [{"itemIdentifier": "m1"}]}
 
 
 def test_dispatcher_retries_temporary_failures():
     from botocore.exceptions import ClientError
-    throttled = ClientError({"Error": {"Code": "Throttling"}}, "SendEmail")
+    throttled = ClientError({"Error": {"Code": "Throttling"}}, "Publish")
     with mock.patch.object(dispatcher, "_persist_pending", return_value={"status": "PENDING"}), \
-         mock.patch.object(dispatcher, "_send_email", side_effect=throttled), \
+         mock.patch.object(dispatcher, "_publish_email", side_effect=throttled), \
          mock.patch.object(dispatcher, "_set_status"):
         result = dispatcher.lambda_handler({"Records": [_record("AppointmentBooked", [
             {"user_id": "p1", "email": "p@x", "role": "patient"}])]}, None)
@@ -138,7 +160,7 @@ def test_promoter_skips_a_waiter_who_already_holds_the_slot():
     queue = [{"patient_id": "p1", "expires_at": 9999999999}]
     with mock.patch.object(promoter, "_live_offer_count", return_value=0), \
          mock.patch.object(promoter, "query_all_items", return_value=queue), \
-         mock.patch.object(promoter, "_patient_contact", return_value={"user_id": "p1", "email": "a@b"}), \
+         mock.patch.object(promoter, "patient_contact", return_value={"user_id": "p1", "email": "a@b"}), \
          mock.patch.object(promoter, "patient_holds_slot", return_value=True), \
          mock.patch.object(promoter, "waitlist_table") as table, \
          mock.patch.object(promoter, "waitlist_offer_table") as offers, \
