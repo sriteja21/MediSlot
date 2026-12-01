@@ -13,6 +13,7 @@ from typing import Any
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from shared.metrics import emit_metric
+from shared.observability import instrument
 
 
 logger = logging.getLogger(__name__)
@@ -159,6 +160,7 @@ def _dispatch_one(notification: dict[str, Any]) -> bool:
     return True
 
 
+@instrument
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, list[dict[str, str]]]:
     failures: list[dict[str, str]] = []
     for record in event.get("Records", []):

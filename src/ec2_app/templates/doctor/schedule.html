@@ -20,6 +20,13 @@
 
     <div id="scheduleAlert" class="page-alert" hidden></div>
 
+    <div class="stats-grid schedule-stats" aria-live="polite">
+      <div class="stat-card"><div class="stat-label">Patients</div><div class="stat-value" id="metricPatients">—</div><div class="stat-sub" id="metricPatientsSub"></div></div>
+      <div class="stat-card"><div class="stat-label">Open seats</div><div class="stat-value" id="metricOpenSeats">—</div><div class="stat-sub">Still bookable</div></div>
+      <div class="stat-card"><div class="stat-label">Closed slots</div><div class="stat-value" id="metricClosed">—</div><div class="stat-sub">Days off or removed hours</div></div>
+      <div class="stat-card stat-next"><div class="stat-label">Next patient</div><div class="stat-value stat-value-text" id="metricNext">—</div><div class="stat-sub" id="metricNextSub"></div></div>
+    </div>
+
     <div class="schedule-toolbar">
       <div class="date-nav">
         <button type="button" class="btn btn-secondary btn-sm" id="previousDate" aria-label="Previous">&larr;</button>
@@ -27,10 +34,11 @@
         <button type="button" class="btn btn-secondary btn-sm" id="nextDate" aria-label="Next">&rarr;</button>
         <button type="button" class="btn btn-secondary btn-sm" id="jumpToday">Today</button>
       </div>
-      <div class="schedule-metrics" aria-live="polite">
-        <span><strong id="metricPatients">—</strong> patients</span>
-        <span><strong id="metricOpenSeats">—</strong> open seats</span>
-        <span><strong id="metricClosed">—</strong> closed slots</span>
+      <div class="schedule-legend" aria-hidden="true">
+        <span><i class="legend-dot is-booked"></i>Booked</span>
+        <span><i class="legend-dot is-full"></i>Full</span>
+        <span><i class="legend-dot is-open"></i>Open</span>
+        <span><i class="legend-dot is-closed"></i>Closed</span>
       </div>
       <div class="segment-control" role="group" aria-label="Show slots">
         <button type="button" class="btn btn-sm active" data-slot-filter="" aria-pressed="true">All</button>
@@ -173,7 +181,12 @@
     let shown = 0;
     const now = Date.now();
 
+    const todayKey = getDoctorToday();
+    let nextVisit = null;
+
     days.forEach(({ dateKey, slots, appointments }) => {
+      let dayPatients = 0;
+      let dayOpen = 0;
       const bySlot = new Map();
       appointments.forEach(appt => {
         if (!bySlot.has(appt.slot_id)) bySlot.set(appt.slot_id, []);
@@ -185,24 +198,56 @@
         const state = slotState(slot);
         const visits = (bySlot.get(slot.slot_id) || []).filter(appt => !String(appt.status || '').startsWith('CANCELLED'));
         patients += visits.length;
-        if (state === 'closed') closed += 1; else openSeats += Math.max(0, Number(slot.free_seats || 0));
+        dayPatients += visits.length;
+        if (state === 'closed') closed += 1;
+        else {
+          openSeats += Math.max(0, Number(slot.free_seats || 0));
+          dayOpen += Math.max(0, Number(slot.free_seats || 0));
+        }
+        const start = new Date(MediSlotTime.normalize(slot.start_time)).getTime();
+        visits.forEach(appt => {
+          if (appt.status === 'CONFIRMED' && start > now && (!nextVisit || start < nextVisit.start)) {
+            nextVisit = { start, name: appt.patient_name, slot };
+          }
+        });
         if (slotFilter && slotFilter !== state) return;
-        rows.push(renderSlotRow(slot, state, visits, typeNames, now));
+        rows.push({ start, element: renderSlotRow(slot, state, visits, typeNames, now) });
       });
-      if (!rows.length) return;
+
+      const isWeek = currentMode === 'week';
+      if (!rows.length && !(isWeek && !slotFilter)) return;
 
       const day = document.createElement('section');
-      day.className = 'agenda-day';
-      if (currentMode === 'week') {
+      day.className = `agenda-day${dateKey === todayKey ? ' is-today' : ''}`;
+      if (isWeek) {
         const heading = document.createElement('div');
         heading.className = 'agenda-day-heading';
-        heading.textContent = dayLabel(dateKey);
+        heading.innerHTML = `<span>${esc(dayLabel(dateKey))}${dateKey === todayKey ? ' <span class="badge badge-primary">Today</span>' : ''}</span>
+          <span class="agenda-day-counts">${slots.length
+            ? `${dayPatients} patient${dayPatients === 1 ? '' : 's'} · ${dayOpen} open`
+            : 'Not working'}</span>`;
         day.appendChild(heading);
       }
-      rows.forEach(row => day.appendChild(row));
+      // A thin "now" line between the last past slot and the next one (today only).
+      let nowPlaced = dateKey !== todayKey;
+      rows.forEach(({ start, element }) => {
+        if (!nowPlaced && start > now) {
+          day.appendChild(nowMarker());
+          nowPlaced = true;
+        }
+        day.appendChild(element);
+      });
+      if (!nowPlaced && rows.length) day.appendChild(nowMarker());
       agenda.appendChild(day);
       shown += rows.length;
     });
+
+    document.getElementById('metricPatientsSub').textContent = currentMode === 'week' ? 'This week' : 'On this day';
+    document.getElementById('metricNext').textContent = nextVisit
+      ? MediSlotTime.formatScheduleTime(nextVisit.slot.start_time, DOCTOR_TIMEZONE) : '—';
+    document.getElementById('metricNextSub').textContent = nextVisit
+      ? `${nextVisit.name || 'Patient'}${currentMode === 'week' ? ` · ${new Date(nextVisit.start).toLocaleDateString(undefined, { timeZone: DOCTOR_TIMEZONE, weekday: 'short' })}` : ''}`
+      : 'No one else booked';
 
     document.getElementById('metricPatients').textContent = patients;
     document.getElementById('metricOpenSeats').textContent = openSeats;
@@ -210,6 +255,8 @@
 
     agenda.hidden = shown === 0;
     empty.hidden = shown > 0;
+    const marker = agenda.querySelector('.agenda-now');
+    if (marker && currentMode === 'day') marker.scrollIntoView({ block: 'nearest' });
     const hasAnySlots = days.some(day => day.slots.length);
     document.getElementById('emptyStateTitle').textContent = hasAnySlots
       ? 'Nothing matches this filter'
@@ -222,10 +269,11 @@
   function renderSlotRow(slot, state, visits, typeNames, now) {
     const started = new Date(MediSlotTime.normalize(slot.start_time)).getTime() <= now;
     const row = document.createElement('article');
-    row.className = `agenda-row${state === 'closed' ? ' is-inactive' : ''}${started ? ' is-past' : ''}`;
     const capacity = Math.max(1, Number(slot.capacity || 1));
     const booked = Number(slot.booked_count || 0);
     const held = Number(slot.held_count || 0);
+    const tone = state === 'closed' ? 'closed' : booked + held >= capacity ? 'full' : booked > 0 ? 'booked' : 'open';
+    row.className = `agenda-row status-${tone}${state === 'closed' ? ' is-inactive' : ''}${started ? ' is-past' : ''}`;
     const closedReason = {
       BLACKOUT: 'Day off',
       BOOKED_OVERLAP: 'Overlaps a booking',
@@ -236,7 +284,7 @@
     visits.forEach(appt => { appt.consultation_type_name = typeName; });
     const patientsHtml = visits.map((appt, index) => `
         <div class="agenda-patient" data-row="${index}" tabindex="0" role="button" aria-label="Details for ${esc(appt.patient_name || 'patient')}">
-          <span class="agenda-patient-name">${esc(appt.patient_name || 'Patient')} ${appt.status === 'CONFIRMED' ? '' : MediSlotStatus.badgeHtml('APPOINTMENT', appt.status)}</span>
+          <span class="agenda-patient-name"><span class="patient-initials" aria-hidden="true">${esc(MediSlotText.initials(appt.patient_name))}</span>${esc(appt.patient_name || 'Patient')} ${appt.status === 'CONFIRMED' ? '' : MediSlotStatus.badgeHtml('APPOINTMENT', appt.status)}</span>
           ${actionButtons(appt, index)}
         </div>`).join('');
 
@@ -261,6 +309,13 @@
 
     bindVisitRows(row, visits);
     return row;
+  }
+
+  function nowMarker() {
+    const marker = document.createElement('div');
+    marker.className = 'agenda-now';
+    marker.innerHTML = `<span>Now · ${esc(MediSlotTime.formatScheduleTime(new Date().toISOString(), DOCTOR_TIMEZONE))}</span>`;
+    return marker;
   }
 
   const ACTION_BUTTONS = {

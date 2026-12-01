@@ -19,6 +19,8 @@ def _load(name: str, relative: str):
 
 dispatcher = _load("dispatcher_handler", "notification_dispatcher/handler.py")
 reschedule = _load("reschedule_handler", "reschedule/handler.py")
+promoter = _load("promoter_handler", "waitlist_promoter/handler.py")
+patient_waitlist = _load("patient_waitlist_actions", "patient/waitlist_actions.py")
 import shared.waitlist as waitlist  # noqa: E402
 
 
@@ -94,9 +96,9 @@ def test_fault_injection_only_when_enabled(monkeypatch):
 
 def test_duplicate_seat_freed_event_creates_no_second_offer():
     slot = {"slot_id": "ct#1", "held_count": 1}
-    with mock.patch.object(waitlist, "_live_offer_count", return_value=1), \
-         mock.patch.object(waitlist, "query_all_items") as queue:
-        assert waitlist.promote_waitlist(slot, seat_already_held=True) is None
+    with mock.patch.object(promoter, "_live_offer_count", return_value=1), \
+         mock.patch.object(promoter, "query_all_items") as queue:
+        assert promoter.promote_waitlist(slot, seat_already_held=True) is None
     queue.assert_not_called()
 
 
@@ -121,11 +123,11 @@ def test_hand_over_never_strands_a_hold_when_publish_fails():
 def test_patient_cannot_wait_for_a_slot_they_booked():
     full_slot = {"slot_id": "ct#1", "start_time": "2026-12-04T05:30:00Z", "consultation_type_id": "ct",
                  "capacity": 1, "booked_count": 1, "held_count": 0, "is_active": True}
-    with mock.patch.object(waitlist, "get_slot_by_id", return_value=full_slot), \
-         mock.patch.object(waitlist, "slot_availability_state", return_value="full"), \
-         mock.patch.object(waitlist, "execute_query", return_value=[{"1": 1}]), \
-         mock.patch.object(waitlist, "waitlist_table") as table:
-        status, body = waitlist.join_waitlist("p1", "ct#1")
+    with mock.patch.object(patient_waitlist, "get_slot_by_id", return_value=full_slot), \
+         mock.patch.object(patient_waitlist, "slot_availability_state", return_value="full"), \
+         mock.patch.object(patient_waitlist, "patient_holds_slot", return_value=True), \
+         mock.patch.object(patient_waitlist, "waitlist_table") as table:
+        status, body = patient_waitlist.join_waitlist("p1", "ct#1")
     assert status == 409
     assert "already booked" in body["message"]
     table.assert_not_called()
@@ -134,14 +136,57 @@ def test_patient_cannot_wait_for_a_slot_they_booked():
 def test_promoter_skips_a_waiter_who_already_holds_the_slot():
     slot = {"slot_id": "ct#1", "start_time": "2026-12-04T05:30:00Z", "consultation_type_id": "ct", "held_count": 1}
     queue = [{"patient_id": "p1", "expires_at": 9999999999}]
-    with mock.patch.object(waitlist, "_live_offer_count", return_value=0), \
-         mock.patch.object(waitlist, "query_all_items", return_value=queue), \
-         mock.patch.object(waitlist, "_patient_contact", return_value={"user_id": "p1", "email": "a@b"}), \
-         mock.patch.object(waitlist, "patient_holds_slot", return_value=True), \
-         mock.patch.object(waitlist, "waitlist_table") as table, \
-         mock.patch.object(waitlist, "waitlist_offer_table") as offers, \
-         mock.patch.object(waitlist, "release_slot_seat") as release:
-        assert waitlist.promote_waitlist(slot, seat_already_held=True) is None
+    with mock.patch.object(promoter, "_live_offer_count", return_value=0), \
+         mock.patch.object(promoter, "query_all_items", return_value=queue), \
+         mock.patch.object(promoter, "_patient_contact", return_value={"user_id": "p1", "email": "a@b"}), \
+         mock.patch.object(promoter, "patient_holds_slot", return_value=True), \
+         mock.patch.object(promoter, "waitlist_table") as table, \
+         mock.patch.object(promoter, "waitlist_offer_table") as offers, \
+         mock.patch.object(promoter, "release_slot_seat") as release:
+        assert promoter.promote_waitlist(slot, seat_already_held=True) is None
     offers.return_value.put_item.assert_not_called()
     table.return_value.delete_item.assert_called_once()
     release.assert_called_once_with(slot, held=True)
+
+
+def test_revert_is_safe_to_retry_and_counts_once():
+    ctx = {"appointment_id": "a1", "original_datetime": "2026-12-04T05:30:00+00:00",
+           "original_consultation_type_id": "ct", "new_datetime": "2026-12-05T05:30:00+00:00",
+           "new_consultation_type_id": "ct"}
+    with mock.patch.object(reschedule, "_move", return_value=1), \
+         mock.patch.object(reschedule, "record") as metric:
+        assert reschedule.revert_appointment(ctx) == {"reverted": True}
+    metric.assert_called_once_with("CompensationPathEntries")
+    # Retry after the first attempt already committed: no error, no second count.
+    with mock.patch.object(reschedule, "_move", return_value=0), \
+         mock.patch.object(reschedule, "execute_query", return_value=[{"1": 1}]), \
+         mock.patch.object(reschedule, "record") as metric:
+        assert reschedule.revert_appointment(ctx)["already"] is True
+    metric.assert_not_called()
+
+
+def test_release_target_phase_metrics():
+    with mock.patch.object(reschedule, "get_slot_by_id", return_value={"slot_id": "ct#1"}), \
+         mock.patch.object(reschedule, "release_slot_seat"), \
+         mock.patch.object(reschedule, "record") as metric:
+        reschedule.release_target({"target_slot_id": "ct#1", "phase": "after_revert"})
+        reschedule.release_target({"target_slot_id": "ct#1", "phase": "after_move_failure"})
+        reschedule.release_target({"target_slot_id": "ct#1", "phase": None})
+    assert [call.args[0] for call in metric.call_args_list] == ["ReschedulesCompensated", "CompensationPathEntries"]
+
+
+def test_seat_handed_to_waitlist_counts_as_held():
+    with mock.patch.object(waitlist, "has_waiters", return_value=True), \
+         mock.patch.object(waitlist, "convert_booked_seat_to_hold"), \
+         mock.patch.object(waitlist, "publish_domain_event"), \
+         mock.patch.object(waitlist, "record") as metric:
+        waitlist.hand_over_freed_seat({"slot_id": "ct#1"})
+    metric.assert_called_once_with("SeatsHeld")
+
+
+def test_released_seat_is_not_counted_as_held():
+    with mock.patch.object(waitlist, "has_waiters", return_value=False), \
+         mock.patch.object(waitlist, "release_slot_seat"), \
+         mock.patch.object(waitlist, "record") as metric:
+        waitlist.hand_over_freed_seat({"slot_id": "ct#1"})
+    metric.assert_not_called()

@@ -10,29 +10,35 @@
     <div class="page-header">
       <div>
         <h1 class="page-title">Profile</h1>
-        <p class="page-subtitle">What patients see when they book you.</p>
+        <p class="page-subtitle">Keep this up to date. Patients see it before they book.</p>
       </div>
     </div>
 
     <div id="profileAlert" class="page-alert" hidden></div>
 
-    <div class="profile-grid">
-      <section class="card" aria-label="Photo and account">
-        <div class="avatar-wrapper">
-          <img id="doctorAvatarImg" class="avatar-img" alt="Your profile photo"
-               src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='112' height='112' viewBox='0 0 24 24' fill='none' stroke='%238590a0' stroke-width='1.2'><circle cx='12' cy='9' r='3.5'/><path d='M5.5 19a6.5 6.5 0 0113 0'/></svg>">
-          <input type="file" id="photoFileInput" accept="image/png,image/jpeg,image/webp" hidden>
-          <button type="button" id="uploadPhotoBtn" class="btn btn-secondary btn-sm">Change photo</button>
-          <span id="photoUploadStatus" class="hint">JPG, PNG or WebP, up to 5 MB.</span>
+    <section class="card profile-identity" aria-label="Your account">
+      <div class="profile-photo">
+        <span id="profileAvatar"></span>
+        <button type="button" id="uploadPhotoBtn" class="profile-photo-button">Change photo</button>
+        <input type="file" id="photoFileInput" accept="image/png,image/jpeg,image/webp" hidden>
+      </div>
+      <div class="profile-identity-main">
+        <div class="doctor-hero-title">
+          <h2 id="identityName">—</h2>
+          <span id="identityVerified" class="badge badge-secondary">Checking…</span>
         </div>
-        <div class="fact-list">
-          <div><span>Email</span><strong id="displayEmail">—</strong></div>
-          <div><span>Licence</span><strong id="displayLicence">—</strong></div>
-          <div><span>Specialisations</span><strong id="displaySpecialisations">—</strong></div>
-          <div><span>Timezone</span><strong id="displayTimezone">—</strong></div>
-        </div>
-      </section>
+        <div class="chip-row" id="identitySpecialties"></div>
+        <dl class="identity-facts">
+          <div><dt>Email</dt><dd id="displayEmail">—</dd></div>
+          <div><dt>Licence</dt><dd id="displayLicence">—</dd></div>
+          <div><dt>Clinic</dt><dd id="displayClinic">—</dd></div>
+          <div><dt>Timezone</dt><dd id="displayTimezone">—</dd></div>
+        </dl>
+        <p id="photoUploadStatus" class="hint">JPG, PNG or WebP, up to 5 MB. A square photo looks best.</p>
+      </div>
+    </section>
 
+    <div class="profile-columns">
       <section class="card" aria-labelledby="detailsTitle">
         <div class="card-header">
           <h2 class="card-title" id="detailsTitle">Details</h2>
@@ -41,28 +47,42 @@
         <form id="profileForm">
           <div class="form-group">
             <label for="full_name">Full name</label>
-            <input type="text" id="full_name" name="full_name" class="form-control" disabled required>
+            <input type="text" id="full_name" name="full_name" class="form-control" maxlength="150" disabled required>
           </div>
           <div class="form-grid-2">
+            <div class="form-group">
+              <label for="phone">Phone <span class="optional-label">Optional</span></label>
+              <input type="tel" id="phone" name="phone" class="form-control" maxlength="20" placeholder="+91 98765 43210" disabled>
+            </div>
             <div class="form-group">
               <label for="years_experience">Years of experience</label>
               <input type="number" id="years_experience" name="years_experience" class="form-control" min="0" max="65" disabled required>
             </div>
-            <div class="form-group">
-              <label for="languages">Languages</label>
-              <input type="text" id="languages" name="languages" class="form-control" placeholder="English, Hindi" disabled>
-              <div class="form-hint">Separate with commas.</div>
-            </div>
+          </div>
+          <div class="form-group">
+            <label for="languages">Languages</label>
+            <input type="text" id="languages" name="languages" class="form-control" placeholder="English, Hindi" disabled>
+            <div class="form-hint">Separate with commas.</div>
           </div>
           <div class="form-group">
             <label for="qualifications">Qualifications</label>
-            <textarea id="qualifications" name="qualifications" class="form-control" rows="3" placeholder="MBBS, MD" disabled></textarea>
+            <textarea id="qualifications" name="qualifications" class="form-control" rows="3" maxlength="500" placeholder="MBBS, MD" disabled></textarea>
           </div>
           <div class="form-actions" id="profileActions" hidden>
             <button type="button" id="cancelProfileBtn" class="btn btn-secondary">Cancel</button>
             <button type="submit" id="saveProfileBtn" class="btn btn-primary">Save</button>
           </div>
         </form>
+      </section>
+
+      <section class="card card-flush" aria-labelledby="previewTitle">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title" id="previewTitle">How patients see you</h2>
+            <p class="card-desc">Updates as you type.</p>
+          </div>
+        </div>
+        <div id="patientPreview" class="profile-preview"></div>
       </section>
     </div>
   </main>
@@ -72,12 +92,15 @@
 {% block scripts %}
 <script>
   let currentProfileData = {};
-  const profileFieldIds = ['full_name', 'years_experience', 'languages', 'qualifications'];
+  let consultationTypes = [];
+  let photoUrl = '';
+  const profileFieldIds = ['full_name', 'phone', 'years_experience', 'languages', 'qualifications'];
 
   document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('editProfileBtn').addEventListener('click', () => setProfileEditing(true));
     document.getElementById('cancelProfileBtn').addEventListener('click', cancelProfileEdit);
     document.getElementById('profileForm').addEventListener('submit', handleProfileSubmit);
+    document.getElementById('profileForm').addEventListener('input', renderPreview);
     document.getElementById('uploadPhotoBtn').addEventListener('click', () => document.getElementById('photoFileInput').click());
     document.getElementById('photoFileInput').addEventListener('change', handlePhotoSelected);
     loadProfile();
@@ -87,28 +110,82 @@
     MediSlotPageAlert.show('profileAlert', message, type);
   }
 
+  function formValues() {
+    return {
+      full_name: document.getElementById('full_name').value.trim(),
+      phone: document.getElementById('phone').value.trim(),
+      years_experience: parseInt(document.getElementById('years_experience').value, 10) || 0,
+      qualifications: document.getElementById('qualifications').value.trim(),
+      languages: document.getElementById('languages').value.split(',').map(item => item.trim()).filter(Boolean),
+    };
+  }
+
   function fillForm(data) {
     document.getElementById('full_name').value = data.full_name || '';
+    document.getElementById('phone').value = data.phone || '';
     document.getElementById('years_experience').value = data.years_experience ?? 0;
     document.getElementById('qualifications').value = data.qualifications || '';
     document.getElementById('languages').value = Array.isArray(data.languages)
       ? data.languages.join(', ') : (data.languages || '');
   }
 
+  function specialties() {
+    return Array.isArray(currentProfileData.specialisations)
+      ? currentProfileData.specialisations.map(item => item.name).filter(Boolean) : [];
+  }
+
+  function renderIdentity() {
+    const values = formValues();
+    const name = values.full_name || currentProfileData.full_name || 'Doctor';
+    document.getElementById('profileAvatar').innerHTML = MediSlotAvatar.html(name, photoUrl, 'doctor-avatar-xl');
+    document.getElementById('identityName').textContent = `Dr. ${name.replace(/^dr\.?\s+/i, '')}`;
+    document.getElementById('identitySpecialties').innerHTML = specialties()
+      .map(item => `<span class="chip">${MediSlotText.escape(item)}</span>`).join('');
+    const verified = Boolean(currentProfileData.is_verified);
+    const badge = document.getElementById('identityVerified');
+    badge.className = `badge ${verified ? 'badge-open' : 'badge-warning'}`;
+    badge.textContent = verified ? 'Verified' : 'Awaiting verification';
+  }
+
+  /* The preview uses the patient page's own renderer, so it cannot drift. */
+  function renderPreview() {
+    const values = formValues();
+    document.getElementById('patientPreview').innerHTML = MediSlotDoctorHero.html({
+      name: values.full_name || currentProfileData.full_name,
+      photoUrl,
+      specialties: specialties(),
+      verified: Boolean(currentProfileData.is_verified),
+      experienceYears: values.years_experience,
+      qualification: values.qualifications,
+      languages: values.languages,
+      clinic: currentProfileData.hospital_name,
+      address: currentProfileData.hospital_address,
+      visits: consultationTypes.filter(type => type.is_active !== false).map(type => ({
+        id: type.id, name: MediSlotText.kind(type.kind), minutes: type.duration_minutes, fee: type.fee_amount,
+      })),
+    });
+    renderIdentity();
+  }
+
   async function loadProfile() {
     try {
-      const response = await fetch('/api/doctor/profile');
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || data.message || 'Could not load your profile.');
+      const [profileResponse, typesResponse] = await Promise.all([
+        fetch('/api/doctor/profile'),
+        fetch('/api/doctor/consultation-types?all=true'),
+      ]);
+      const data = await profileResponse.json();
+      if (!profileResponse.ok) throw new Error(data.error || data.message || 'Could not load your profile.');
+      const types = typesResponse.ok ? await typesResponse.json() : [];
+      consultationTypes = Array.isArray(types) ? types : (types.consultation_types || []);
       currentProfileData = data;
+      photoUrl = data.photo_url || '';
       fillForm(data);
       document.getElementById('displayEmail').textContent = data.email || '—';
       document.getElementById('displayLicence').textContent = data.licence_number || '—';
-      document.getElementById('displaySpecialisations').textContent = Array.isArray(data.specialisations)
-        ? data.specialisations.map(item => item.name).join(', ') || '—' : '—';
+      document.getElementById('displayClinic').textContent = data.hospital_name || '—';
       document.getElementById('displayTimezone').textContent = data.timezone || 'UTC';
-      if (data.photo_url) document.getElementById('doctorAvatarImg').src = data.photo_url;
       setProfileEditing(false);
+      renderPreview();
     } catch (error) {
       showAlert(error.message, 'danger');
     }
@@ -124,18 +201,15 @@
   function cancelProfileEdit() {
     fillForm(currentProfileData);
     setProfileEditing(false);
+    renderPreview();
   }
 
   async function handleProfileSubmit(event) {
     event.preventDefault();
     const button = document.getElementById('saveProfileBtn');
     button.disabled = true;
-    const payload = {
-      full_name: document.getElementById('full_name').value.trim(),
-      years_experience: parseInt(document.getElementById('years_experience').value, 10) || 0,
-      qualifications: document.getElementById('qualifications').value.trim(),
-      languages: document.getElementById('languages').value.split(',').map(item => item.trim()).filter(Boolean),
-    };
+    const payload = formValues();
+    payload.phone = payload.phone || null;
     try {
       const response = await fetch('/doctor/profile/update', {
         method: 'POST',
@@ -149,7 +223,8 @@
       document.getElementById('sidebarDoctorName').textContent = `Dr. ${payload.full_name}`;
       document.getElementById('sidebarDoctorInitials').textContent = MediSlotText.initials(payload.full_name);
       setProfileEditing(false);
-      showAlert('Profile saved.');
+      renderPreview();
+      showAlert('Profile saved. Patients see the change straight away.');
     } catch (error) {
       showAlert(error.message, 'danger');
     } finally {
@@ -162,6 +237,7 @@
     if (!file) return;
     if (file.size > 5 * 1024 * 1024) {
       showAlert('That photo is larger than 5 MB.', 'danger');
+      event.target.value = '';
       return;
     }
     const status = document.getElementById('photoUploadStatus');
@@ -170,14 +246,15 @@
     status.textContent = 'Uploading…';
     try {
       const presigned = await fetch(`/doctor/photo-upload-url?content_type=${encodeURIComponent(file.type)}`);
-      if (!presigned.ok) throw new Error('Could not start the upload.');
-      const { upload_url: uploadUrl } = await presigned.json();
-      const upload = await fetch(uploadUrl, { method: 'PUT', headers: { 'Content-Type': file.type }, body: file });
-      if (!upload.ok) throw new Error('The upload failed.');
-      document.getElementById('doctorAvatarImg').src = URL.createObjectURL(file);
-      status.textContent = 'Photo updated.';
+      const info = await presigned.json().catch(() => ({}));
+      if (!presigned.ok) throw new Error(info.error || info.message || 'Could not start the upload.');
+      const upload = await fetch(info.upload_url, { method: 'PUT', headers: { 'Content-Type': file.type }, body: file });
+      if (!upload.ok) throw new Error('The upload failed. Please try again.');
+      photoUrl = URL.createObjectURL(file);
+      renderPreview();
+      status.textContent = 'Photo updated. Patients now see it on your profile.';
     } catch (error) {
-      status.textContent = 'JPG, PNG or WebP, up to 5 MB.';
+      status.textContent = 'JPG, PNG or WebP, up to 5 MB. A square photo looks best.';
       showAlert(error.message, 'danger');
     } finally {
       button.disabled = false;

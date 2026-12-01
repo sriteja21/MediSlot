@@ -32,6 +32,10 @@ def publish_domain_event(
     global _events
     if _events is None:
         _events = boto3.client("events", region_name=os.environ.get("AWS_REGION", "ap-south-1"))
+    from shared.observability import current_correlation_id
+
+    # Consumers continue the same request's correlation ID (design doc 2.1).
+    detail = {**detail, "correlation_id": detail.get("correlation_id") or current_correlation_id()}
     response = _events.put_events(Entries=[{
         "EventBusName": os.environ["EVENT_BUS_NAME"],
         "Source": source,

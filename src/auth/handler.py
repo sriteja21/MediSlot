@@ -38,6 +38,7 @@ import pymysql
 from botocore.exceptions import ClientError
  
 from shared.database import execute_query, get_database_connection
+from shared.observability import instrument, record
  
  
 # ============================================================
@@ -1041,6 +1042,20 @@ def login_user(
     expected_role: str | None = None,
     correlation_id: str | None = None,
 ) -> dict[str, Any]:
+    """Authenticate and count the outcome: 200 is a success, 401 a failure."""
+    result = _authenticate(body, expected_role, correlation_id)
+    if result.get("statusCode") == 200:
+        record("LoginSuccesses")
+    elif result.get("statusCode") == 401:
+        record("LoginFailures")
+    return result
+
+
+def _authenticate(
+    body: dict[str, Any],
+    expected_role: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
     """Authenticate credentials and issue tokens with timed stage logs."""
  
     login_started = time.perf_counter()
@@ -1347,6 +1362,7 @@ def logout_session(
 # ROUTER
 # ============================================================
  
+@instrument
 def lambda_handler(
     event: dict[str, Any],
     context: Any,

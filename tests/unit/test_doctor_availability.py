@@ -69,3 +69,24 @@ def test_unknown_appointment_view_is_rejected():
 
 def test_appointments_route_is_registered():
     assert doctor.parse_route("/dev/doctors/me/appointments") == ("/doctors/me/appointments", None)
+
+
+def test_completed_and_no_show_visits_are_counted():
+    appointment_spec = importlib.util.spec_from_file_location("appointment_handler", SRC / "appointment" / "handler.py")
+    appointment = importlib.util.module_from_spec(appointment_spec)
+    appointment_spec.loader.exec_module(appointment)
+    from datetime import datetime, timezone
+    past = {"appointment_id": "a1", "patient_id": "p1", "consultation_type_id": "ct", "payment_id": None,
+            "fee_amount": 0, "appointment_status": "CONFIRMED",
+            "appointment_datetime": datetime(2020, 1, 1, tzinfo=timezone.utc)}
+    policy = {"tiers": [{"minimum_hours": 0, "refund_percent": 0, "inclusive": True}], "no_show_refund_percent": 0}
+    with mock.patch.object(appointment, "_load_appointment", return_value=dict(past)), \
+         mock.patch.object(appointment, "_close_appointment"), \
+         mock.patch.object(appointment, "load_refund_policy", return_value=policy), \
+         mock.patch.object(appointment, "_notify"), \
+         mock.patch.object(appointment, "record") as metric:
+        appointment.complete_appointment("a1", "d1")
+        appointment.mark_no_show("a1", "d1")
+    names = [call.args[0] for call in metric.call_args_list]
+    assert names.count("AppointmentsCompleted") == 1
+    assert names.count("NoShows") == 1

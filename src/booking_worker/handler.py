@@ -16,6 +16,7 @@ from botocore.exceptions import ClientError
 from shared.booking import slot_sk_for
 from shared.database import database_transaction
 from shared.notifications import publish_appointment_notification
+from shared.observability import instrument, record as record_metric
 
 
 logger = logging.getLogger()
@@ -37,6 +38,10 @@ MAX_RESERVATION_RETRIES = 8
 
 class ExistingAppointmentError(Exception):
     """Raised when a patient already has an active appointment for the slot."""
+
+
+class SlotFullError(ExistingAppointmentError):
+    """The slot has no free seat left (counted as BookingsRejectedFull)."""
 
 
 class BookingAlreadyHandled(Exception):
@@ -82,8 +87,10 @@ def _slot_reservation_condition(
     capacity = int(slot["capacity"])
     booked = int(slot.get("booked_count", 0) or 0)
     held = int(slot.get("held_count", 0) or 0)
-    if not slot.get("is_active") or slot.get("is_blocked") or booked + held >= capacity:
+    if not slot.get("is_active") or slot.get("is_blocked"):
         raise ExistingAppointmentError("The selected slot is no longer available.")
+    if booked + held >= capacity:
+        raise SlotFullError("The selected slot is no longer available.")
 
     values: dict[str, Any] = {
         ":active": True,
@@ -203,6 +210,7 @@ def _reserve_slot(request: dict[str, Any]) -> dict[str, Any]:
             error_code = exc.response.get("Error", {}).get("Code")
             if error_code != "TransactionCanceledException":
                 raise
+            record_metric("BookingConflictRetries")
             cancellation_reasons = exc.response.get("CancellationReasons") or []
             last_cancellation_reasons = [
                 {
@@ -236,7 +244,7 @@ def _reserve_slot(request: dict[str, Any]) -> dict[str, Any]:
             if latest_slot and int(latest_slot.get("booked_count", 0) or 0) + int(
                 latest_slot.get("held_count", 0) or 0
             ) >= int(latest_slot.get("capacity", 0) or 0):
-                raise ExistingAppointmentError(
+                raise SlotFullError(
                     "The selected slot is no longer available."
                 ) from exc
             if attempt < MAX_RESERVATION_RETRIES - 1:
@@ -511,6 +519,7 @@ def _create_or_recover_appointment(
                     )
 
             notification = {
+                "created": not existing,
                 "appointment_id": appointment_id,
                 "patient_id": str(request["patient_id"]),
                 "consultation_type_id": str(request["consultation_type_id"]),
@@ -604,6 +613,8 @@ def _process_booking(user_id: str, scope_key: str) -> dict[str, Any]:
             payment_id,
         )
     except ExistingAppointmentError as exc:
+        if isinstance(exc, SlotFullError):
+            record_metric("BookingsRejectedFull")
         if request.get("slot_reserved"):
             if _get_slot(str(request["doctor_id"]), str(request["slot_sk"])):
                 _release_reserved_slot_and_decline(request, str(exc))
@@ -614,6 +625,9 @@ def _process_booking(user_id: str, scope_key: str) -> dict[str, Any]:
         return {"status": "DECLINED", "notification": None}
 
     _mark_confirmed(request, appointment_id, owns_slot)
+    if notification.get("created"):
+        # Count only the first commit; redelivered messages recover the same row.
+        record_metric("AppointmentsBooked", Source="booking")
     return {
         "status": "CONFIRMED",
         "appointment_id": appointment_id,
@@ -621,6 +635,7 @@ def _process_booking(user_id: str, scope_key: str) -> dict[str, Any]:
     }
 
 
+@instrument
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     failures: list[dict[str, str]] = []
     for record in event.get("Records", []):

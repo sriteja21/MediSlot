@@ -212,8 +212,9 @@ async function loadDashboard() {
     if (next) {
       nextCard.innerHTML = `
         <strong>${escapeHtml(formatVisitTime(next.slot_start_utc))}</strong>
-        <span>${escapeHtml(next.doctor_name || 'Doctor')} · ${escapeHtml(next.consultation_type || 'Consultation')}</span>
-        <span>${escapeHtml(next.hospital_name || '')}</span>`;
+        <span class="next-visit-doctor">${MediSlotAvatar.html(next.doctor_name, next.doctor_photo_url, 'doctor-avatar-sm')}
+          <span>${escapeHtml(next.doctor_name || 'Doctor')} · ${escapeHtml(next.consultation_type || 'Consultation')}<small>${escapeHtml(next.hospital_name || '')}</small></span>
+        </span>`;
       const details = document.createElement('button');
       details.type = 'button';
       details.className = 'btn btn-secondary btn-sm';
@@ -345,10 +346,8 @@ async function loadDoctors() {
 function createDoctorCard(doctor) {
   const card = document.createElement('article');
   card.className = 'doctor-result';
-  const initials = String(doctor.doctor_name || 'D')
-    .split(/\s+/).slice(0, 2).map(name => name[0]).join('').toUpperCase();
   card.innerHTML = `
-    <div class="doctor-avatar" aria-hidden="true">${escapeHtml(initials)}</div>
+    ${MediSlotAvatar.html(doctor.doctor_name, doctor.photo_url)}
     <div class="doctor-result-info">
       <h3>${escapeHtml(doctor.doctor_name || 'Doctor')}</h3>
       <p class="doctor-specialty">${escapeHtml(doctor.specializations || 'General practice')}</p>
@@ -399,7 +398,6 @@ async function loadDoctorProfile(doctorId) {
       new Date().toISOString(),
       selectedDoctor.timezone || 'UTC',
     );
-    document.getElementById('doctorProfileTitle').textContent = selectedDoctor.doctor_name || 'Doctor details';
     renderDoctorProfile(selectedDoctor);
     const selector = document.getElementById('consultationSelect');
     (selectedDoctor.consultations || []).forEach(consultation => {
@@ -425,21 +423,31 @@ async function loadDoctorProfile(doctorId) {
 
 function renderDoctorProfile(doctor) {
   const profile = document.getElementById('doctorProfileContent');
-  document.getElementById('doctorProfileSubtitle').textContent =
-    [doctor.specializations, doctor.hospital_name].filter(Boolean).join(' · ') || 'Choose a visit type and an open time.';
-  profile.innerHTML = `
-    <div class="doctor-profile-heading">
-      <div class="doctor-avatar doctor-avatar-large" aria-hidden="true">${escapeHtml(MediSlotText.initials(doctor.doctor_name))}</div>
-      <div>
-        <h2>${escapeHtml(doctor.doctor_name || 'Doctor')}</h2>
-        <p class="doctor-specialty">${escapeHtml(doctor.specializations || 'General practice')}</p>
-      </div>
-    </div>
-    <div class="doctor-profile-facts">
-      <div><span>Experience</span><strong>${Number(doctor.experience_years || 0)} years</strong></div>
-      <div><span>Qualifications</span><strong>${escapeHtml(doctor.qualification || '—')}</strong></div>
-      <div><span>Clinic</span><strong>${escapeHtml(doctor.hospital_name || '—')}</strong><small>${escapeHtml(doctor.hospital_address || '')}</small></div>
-    </div>`;
+  document.title = `${doctor.doctor_name || 'Doctor'} | MediSlot`;
+  profile.innerHTML = MediSlotDoctorHero.html({
+    name: doctor.doctor_name,
+    photoUrl: doctor.photo_url,
+    specialties: String(doctor.specializations || '').split(',').map(item => item.trim()).filter(Boolean),
+    verified: true,
+    experienceYears: Number(doctor.experience_years || 0),
+    qualification: doctor.qualification,
+    languages: Array.isArray(doctor.languages) ? doctor.languages : [],
+    clinic: doctor.hospital_name,
+    address: doctor.hospital_address,
+    clinicPhone: doctor.hospital_phone,
+    visits: (doctor.consultations || []).map(item => ({
+      id: item.consultation_type_id, name: item.name, minutes: item.duration_minutes, fee: item.fee,
+    })),
+  }, { selectableVisits: true });
+  // Picking a visit type in the card filters the times below.
+  profile.querySelectorAll('[data-visit-id]').forEach(button => button.addEventListener('click', () => {
+    const select = document.getElementById('consultationSelect');
+    select.value = select.value === button.dataset.visitId ? '' : button.dataset.visitId;
+    select.dispatchEvent(new Event('change'));
+    profile.querySelectorAll('[data-visit-id]').forEach(item =>
+      item.classList.toggle('selected', item.dataset.visitId === select.value));
+    document.getElementById('bookingTitle').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }));
 }
 
 async function loadDoctorSlots() {
@@ -930,7 +938,8 @@ function createAppointmentRow(appointment) {
   when.innerHTML = `<strong>${escapeHtml(formatVisitTime(appointment.slot_start_utc))}</strong>`;
   const doctor = document.createElement('td');
   doctor.dataset.label = 'Doctor';
-  doctor.innerHTML = `${escapeHtml(appointment.doctor_name || 'Doctor')}<small>${escapeHtml(appointment.hospital_name || '')}</small>`;
+  doctor.innerHTML = `<span class="cell-with-avatar">${MediSlotAvatar.html(appointment.doctor_name, appointment.doctor_photo_url, 'doctor-avatar-sm')}
+    <span>${escapeHtml(appointment.doctor_name || 'Doctor')}<small>${escapeHtml(appointment.hospital_name || '')}</small></span></span>`;
   const visit = document.createElement('td');
   visit.dataset.label = 'Visit';
   visit.textContent = appointment.consultation_type || 'Consultation';
@@ -1017,6 +1026,7 @@ function createAppointmentItem(appointment) {
   button.setAttribute('aria-label', `Appointment with ${appointment.doctor_name || 'doctor'}, open details`);
   button.innerHTML = `
     <span class="patient-appointment-date">${escapeHtml(formatVisitTime(appointment.slot_start_utc))}</span>
+    ${MediSlotAvatar.html(appointment.doctor_name, appointment.doctor_photo_url, 'doctor-avatar-sm')}
     <span class="patient-appointment-details">
       <strong>${escapeHtml(appointment.doctor_name || 'Doctor')}</strong>
       <span>${escapeHtml(appointment.consultation_type || 'Consultation')} · ${escapeHtml(appointment.hospital_name || '')}</span>
@@ -1042,6 +1052,7 @@ function showAppointmentDetails(appointment) {
   MediSlotDialog.details({
     title: appointment.doctor_name || 'Appointment',
     subtitle: formatVisitTime(appointment.slot_start_utc),
+    avatarHtml: MediSlotAvatar.html(appointment.doctor_name, appointment.doctor_photo_url),
     rows: [
       ['Where', [appointment.hospital_name, appointment.hospital_city].filter(Boolean).join(', ')],
       ['Visit', appointment.consultation_type || 'Consultation'],

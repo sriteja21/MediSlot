@@ -1,18 +1,10 @@
-import json
-import os
-import time
+"""Business metrics in the ``medislot`` namespace (kept for existing callers).
+
+New code can call ``shared.observability.record`` directly.
+"""
+
+from shared.observability import record
 
 
-def emit_metric(name: str, value: float = 1, unit: str = "Count") -> None:
-    print(json.dumps({
-        "_aws": {
-            "Timestamp": int(time.time() * 1000),
-            "CloudWatchMetrics": [{
-                "Namespace": "MediSlot",
-                "Dimensions": [["Environment"]],
-                "Metrics": [{"Name": name, "Unit": unit}],
-            }],
-        },
-        "Environment": os.environ.get("ENVIRONMENT", "dev"),
-        name: value,
-    }))
+def emit_metric(name: str, value: float = 1, unit: str = "Count", **dimensions: str) -> None:
+    record(name, value, unit, **dimensions)

@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import secrets
+import uuid
 from functools import wraps
 from typing import Any
 from urllib.parse import quote
@@ -72,7 +73,10 @@ def api_call(
     the new token in Flask's request context for subsequent cookie updating.
     """
     token = request.cookies.get("access_token")
-    headers: dict[str, str] = {"Content-Type": "application/json"}
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "X-Correlation-Id": g.correlation_id,
+    }
     headers.update(extra_headers or {})
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -94,7 +98,7 @@ def api_call(
         except Exception:
             data = {"message": resp.text or f"HTTP {status_code}"}
     except requests.RequestException as exc:
-        logger.warning("API connection failed. url=%s exc=%s", url, exc)
+        logger.warning("API connection failed. url=%s correlation_id=%s exc=%s", url, g.correlation_id, exc)
         return 503, {
             "message": "MediSlot is temporarily unreachable. Please try again shortly.",
         }
@@ -108,6 +112,7 @@ def api_call(
                 refresh_resp = requests.post(
                     f"{API_BASE_URL}/auth/refresh",
                     json={"refresh_token": refresh_token},
+                    headers={"X-Correlation-Id": g.correlation_id},
                     timeout=10,
                 )
                 if refresh_resp.status_code == 200:
@@ -136,6 +141,22 @@ def api_call(
                 logger.warning("Refresh token attempt failed: %s", ref_exc)
 
     return status_code, data
+
+
+CORRELATION_ID = re.compile(r"[A-Za-z0-9._:-]{8,64}")
+
+
+@app.before_request
+def assign_correlation_id():
+    """One ID per browser request, sent to the API and echoed back for support."""
+    incoming = request.headers.get("X-Correlation-Id", "").strip()
+    g.correlation_id = incoming if CORRELATION_ID.fullmatch(incoming) else f"req-{uuid.uuid4()}"
+
+
+@app.after_request
+def echo_correlation_id(response):
+    response.headers["X-Correlation-Id"] = getattr(g, "correlation_id", "")
+    return response
 
 
 @app.after_request

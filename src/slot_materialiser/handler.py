@@ -22,6 +22,7 @@ from botocore.exceptions import ClientError
 
 from shared.database import execute_query
 from read_api.service import query_doctor_slots, slot_sort_key, to_utc_datetime
+from shared.observability import instrument, record
 
 # ============================================================
 # LOGGING & CONFIGURATION
@@ -145,6 +146,7 @@ def update_unbooked_slot(
 # HANDLER
 # ============================================================
 
+@instrument
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """
     Main Lambda entrypoint.
@@ -386,6 +388,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         )
 
     total_generated = 0
+    seats_opened = 0
     total_updated = 0
     total_deactivated = 0
     total_skipped = 0
@@ -536,6 +539,8 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                         ConditionExpression=Attr("slot_sk").not_exists(),
                     )
                     total_generated += 1
+                    if item["is_active"]:
+                        seats_opened += int(item["capacity"])
                 except ClientError as exc:
                     if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
                         total_skipped += 1
@@ -578,6 +583,8 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             else:
                 total_skipped += 1
 
+    if seats_opened:
+        record("SlotSeatsOpened", seats_opened)
     logger.info(
         "Slot materialisation completed. generated=%d updated=%d deactivated=%d skipped=%d",
         total_generated,

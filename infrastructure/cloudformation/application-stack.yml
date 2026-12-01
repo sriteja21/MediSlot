@@ -70,6 +70,9 @@ Globals:
       Variables:
 
         ENVIRONMENT: !Ref Environment
+        POWERTOOLS_METRICS_NAMESPACE: medislot
+        POWERTOOLS_LOG_LEVEL: INFO
+        POWERTOOLS_LOGGER_LOG_EVENT: "false"
 
         JWT_SECRET_PARAMETER_NAME: !Ref JWTSecretParameterName
 
@@ -193,7 +196,7 @@ Resources:
 
       Cors:
         AllowOrigin: "'*'"
-        AllowHeaders: "'Content-Type,Authorization'"
+        AllowHeaders: "'Content-Type,Authorization,Idempotency-Key,X-Correlation-Id'"
         AllowMethods: "'GET,POST,PUT,PATCH,DELETE,OPTIONS'"
 
       # All routes require JWT authorization by default.
@@ -241,6 +244,9 @@ Resources:
       CodeUri: ../../src/auth/
 
       Handler: handler.lambda_handler
+      Environment:
+        Variables:
+          MEDISLOT_SERVICE: auth
 
       Runtime: python3.12
 
@@ -386,6 +392,7 @@ Resources:
 
       Environment:
         Variables:
+          MEDISLOT_SERVICE: authorizer
 
           ENVIRONMENT: !Ref Environment
 
@@ -420,6 +427,12 @@ Resources:
               !Sub "MediSlot-PrivateSubnet1Id-${Environment}"
           - Fn::ImportValue:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
+      Environment:
+        Variables:
+          MEDISLOT_SERVICE: read-api
+          PROFILE_PHOTO_BUCKET:
+            Fn::ImportValue:
+              !Sub "MediSlot-ProfilePhotosBucketName-${Environment}"
       Events:
         SlotsGet:
           Type: Api
@@ -467,6 +480,7 @@ Resources:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
       Environment:
         Variables:
+          MEDISLOT_SERVICE: doctor-api
           PROFILE_PHOTO_BUCKET:
             Fn::ImportValue:
               !Sub "MediSlot-ProfilePhotosBucketName-${Environment}"
@@ -636,7 +650,11 @@ Resources:
           !Sub "MediSlot-PatientLambdaRoleArn-${Environment}"
       Environment:
         Variables:
+          MEDISLOT_SERVICE: patient-api
           BOOKING_QUEUE_URL: !Ref MediSlotBookingQueue
+          PROFILE_PHOTO_BUCKET:
+            Fn::ImportValue:
+              !Sub "MediSlot-ProfilePhotosBucketName-${Environment}"
       VpcConfig:
         SecurityGroupIds:
           - Fn::ImportValue:
@@ -848,6 +866,7 @@ Resources:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
       Environment:
         Variables:
+          MEDISLOT_SERVICE: booking
           SLOTS_TABLE:
             Fn::ImportValue:
               !Sub "MediSlot-SlotsV2TableName-${Environment}"
@@ -892,6 +911,7 @@ Resources:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
       Environment:
         Variables:
+          MEDISLOT_SERVICE: booking
           SLOTS_TABLE:
             Fn::ImportValue:
               !Sub "MediSlot-SlotsV2TableName-${Environment}"
@@ -930,6 +950,7 @@ Resources:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
       Environment:
         Variables:
+          MEDISLOT_SERVICE: appointment
           SLOTS_TABLE:
             Fn::ImportValue:
               !Sub "MediSlot-SlotsV2TableName-${Environment}"
@@ -1108,6 +1129,7 @@ Resources:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
       Environment:
         Variables:
+          MEDISLOT_SERVICE: waitlist
           WAITLIST_TABLE:
             Fn::ImportValue:
               !Sub "MediSlot-WaitlistTableName-${Environment}"
@@ -1148,6 +1170,7 @@ Resources:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
       Environment:
         Variables:
+          MEDISLOT_SERVICE: waitlist
           WAITLIST_TABLE:
             Fn::ImportValue:
               !Sub "MediSlot-WaitlistTableName-${Environment}"
@@ -1177,6 +1200,7 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
       Policies:
         - PolicyName: !Sub "MediSlot-WaitlistPromoterResources-${Environment}"
           PolicyDocument:
@@ -1256,6 +1280,7 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
       Policies:
         - PolicyName: !Sub "MediSlot-WaitlistSweeperResources-${Environment}"
           PolicyDocument:
@@ -1278,51 +1303,6 @@ Resources:
                 Effect: Allow
                 Action: events:PutEvents
                 Resource: !GetAtt MediSlotEventBus.Arn
-
-  BookingDlqAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "MediSlot-BookingDlq-${Environment}"
-      Namespace: AWS/SQS
-      MetricName: ApproximateNumberOfMessagesVisible
-      Dimensions:
-        - Name: QueueName
-          Value: !GetAtt MediSlotBookingDeadLetterQueue.QueueName
-      Statistic: Maximum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-
-  NotificationDlqAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "MediSlot-NotificationDlq-${Environment}"
-      Namespace: AWS/SQS
-      MetricName: ApproximateNumberOfMessagesVisible
-      Dimensions:
-        - Name: QueueName
-          Value: !GetAtt NotificationEventsDlq.QueueName
-      Statistic: Maximum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-
-  WaitlistDlqAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "MediSlot-WaitlistDlq-${Environment}"
-      Namespace: AWS/SQS
-      MetricName: ApproximateNumberOfMessagesVisible
-      Dimensions:
-        - Name: QueueName
-          Value: !GetAtt WaitlistEventsDlq.QueueName
-      Statistic: Maximum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
 
   MediSlotNotificationDispatcherLogGroup:
     Type: AWS::Logs::LogGroup
@@ -1407,6 +1387,7 @@ Resources:
       Role: !GetAtt MediSlotNotificationDispatcherRole.Arn
       Environment:
         Variables:
+          MEDISLOT_SERVICE: notification
           NOTIFICATIONS_TABLE:
             Fn::ImportValue:
               !Sub "MediSlot-NotificationsTableName-${Environment}"
@@ -1446,6 +1427,7 @@ Resources:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
       Environment:
         Variables:
+          MEDISLOT_SERVICE: reschedule
           ENABLE_FAULT_INJECTION: !Ref EnableFaultInjection
           SLOTS_TABLE:
             Fn::ImportValue:
@@ -1494,6 +1476,7 @@ Resources:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
       Environment:
         Variables:
+          MEDISLOT_SERVICE: reminder
           EVENT_BUS_NAME: !Ref MediSlotEventBus
       Events:
         Every15Minutes:
@@ -1567,6 +1550,7 @@ Resources:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
       Environment:
         Variables:
+          MEDISLOT_SERVICE: slots
           SLOTS_TABLE:
             Fn::ImportValue:
               !Sub "MediSlot-SlotsV2TableName-${Environment}"

@@ -231,7 +231,8 @@ window.MediSlotDialog = {
     dialog.setAttribute('aria-labelledby', 'msDialogTitle');
     dialog.innerHTML = `
       <div class="patient-dialog-header">
-        <div>
+        <span id="msDialogAvatar" class="ms-dialog-avatar"></span>
+        <div class="ms-dialog-heading">
           <h2 id="msDialogTitle"></h2>
           <p class="ms-dialog-subtitle" id="msDialogSubtitle"></p>
         </div>
@@ -247,9 +248,12 @@ window.MediSlotDialog = {
     return dialog;
   },
 
-  _open({ title, subtitle = '', body, buttons }) {
+  _open({ title, subtitle = '', body, buttons, avatarHtml = '' }) {
     const dialog = this._dialog();
     if (dialog.open) dialog.close('replaced');
+    const avatar = dialog.querySelector('#msDialogAvatar');
+    avatar.innerHTML = avatarHtml;
+    avatar.hidden = !avatarHtml;
     dialog.querySelector('#msDialogTitle').textContent = title;
     const sub = dialog.querySelector('#msDialogSubtitle');
     sub.textContent = subtitle;
@@ -306,7 +310,7 @@ window.MediSlotDialog = {
   },
 
   /* rows: [[label, value | Node]]; actions: [{ label, tone, onClick }] run after closing. */
-  details({ title, subtitle = '', rows = [], note = '', actions = [] }) {
+  details({ title, subtitle = '', rows = [], note = '', actions = [], avatarHtml = '' }) {
     const list = document.createElement('div');
     list.className = 'ms-detail-list';
     rows.filter(row => row && row[1] !== undefined && row[1] !== null && row[1] !== '').forEach(([label, value]) => {
@@ -323,6 +327,7 @@ window.MediSlotDialog = {
     const dialog = this._open({
       title,
       subtitle,
+      avatarHtml,
       body: [list, note ? this._text(note, 'patient-dialog-note') : null],
       buttons: [
         ...actions.map(action => this._button(action.label, tones[action.tone] || 'btn-secondary', () => {
@@ -499,5 +504,75 @@ window.MediSlotDoctorVisit = {
         onClick: () => this.run(appointment, action, { onDone, onError }),
       })),
     });
+  },
+};
+
+/* Doctor avatar: photo when there is one, initials underneath as the fallback.
+   A broken or expired photo link removes itself and the initials show. */
+window.MediSlotAvatar = {
+  html(name, url, className = '') {
+    const initials = MediSlotText.escape(MediSlotText.initials(name));
+    const img = url
+      ? `<img data-avatar src="${MediSlotText.escape(url)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+      : '';
+    return `<span class="doctor-avatar ${className}" aria-hidden="true">${initials}${img}</span>`;
+  },
+};
+
+document.addEventListener('error', event => {
+  if (event.target instanceof HTMLImageElement && event.target.hasAttribute('data-avatar')) {
+    event.target.remove();
+  }
+}, true);
+
+/* One "doctor hero" card used by the patient booking page and by the doctor's
+   own Profile preview, so the doctor sees exactly what patients see.
+   doctor: { name, photoUrl, specialties[], verified, experienceYears,
+             qualification, languages[], clinic, address, clinicPhone,
+             visits: [{ id, name, minutes, fee }] } */
+window.MediSlotDoctorHero = {
+  html(doctor, { selectableVisits = false } = {}) {
+    const esc = MediSlotText.escape;
+    const chips = list => list.filter(Boolean).map(item => `<span class="chip">${esc(item)}</span>`).join('');
+    const visits = doctor.visits || [];
+    const fees = visits.map(visit => Number(visit.fee || 0));
+    const minFee = fees.length ? Math.min(...fees) : null;
+    const maxFee = fees.length ? Math.max(...fees) : null;
+    const feeLabel = minFee === null ? '' : maxFee === 0 ? 'Free'
+      : minFee === maxFee ? MediSlotMoney.formatINR(minFee, 0)
+        : `${minFee === 0 ? 'Free' : MediSlotMoney.formatINR(minFee, 0)} – ${MediSlotMoney.formatINR(maxFee, 0)}`;
+    const facts = [
+      doctor.experienceYears ? `${doctor.experienceYears} years experience` : '',
+      doctor.qualification || '',
+    ].filter(Boolean);
+    const visitTag = selectableVisits ? 'button type="button"' : 'div';
+    const visitClose = selectableVisits ? 'button' : 'div';
+
+    return `
+      <div class="doctor-hero">
+        ${MediSlotAvatar.html(doctor.name, doctor.photoUrl, 'doctor-avatar-xl')}
+        <div class="doctor-hero-main">
+          <div class="doctor-hero-title">
+            <h2>${esc(doctor.name || 'Doctor')}</h2>
+            ${doctor.verified ? '<span class="badge badge-open">Verified</span>' : ''}
+          </div>
+          ${doctor.specialties?.length ? `<div class="chip-row">${chips(doctor.specialties)}</div>` : ''}
+          ${facts.length ? `<p class="doctor-hero-facts">${facts.map(esc).join(' · ')}</p>` : ''}
+          ${doctor.languages?.length ? `<p class="doctor-hero-line"><span>Speaks</span>${esc(doctor.languages.join(', '))}</p>` : ''}
+          ${doctor.clinic ? `<p class="doctor-hero-line"><span>Clinic</span>${esc(doctor.clinic)}${doctor.address ? `, ${esc(doctor.address)}` : ''}</p>` : ''}
+          ${doctor.clinicPhone ? `<p class="doctor-hero-line"><span>Phone</span><a href="tel:${esc(doctor.clinicPhone)}">${esc(doctor.clinicPhone)}</a></p>` : ''}
+        </div>
+        ${visits.length ? `
+        <div class="doctor-hero-visits">
+          <div class="doctor-hero-fee"><span>Fee</span><strong>${esc(feeLabel)}</strong></div>
+          <div class="visit-list">
+            ${visits.map(visit => `
+              <${visitTag} class="visit-item" data-visit-id="${esc(visit.id)}">
+                <span>${esc(visit.name)}<small>${Number(visit.minutes || 0)} min</small></span>
+                <strong>${Number(visit.fee || 0) > 0 ? MediSlotMoney.formatINR(visit.fee, 0) : 'Free'}</strong>
+              </${visitClose}>`).join('')}
+          </div>
+        </div>` : ''}
+      </div>`;
   },
 };

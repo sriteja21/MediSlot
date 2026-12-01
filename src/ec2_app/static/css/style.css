@@ -2562,3 +2562,492 @@ a.auth-logo:hover {
   color: var(--primary);
   font-weight: 600;
 }
+
+/* ==========================================================================
+   Doctor photos, doctor hero card, chips
+   ========================================================================== */
+.doctor-avatar {
+  position: relative;
+  flex: none;
+  overflow: hidden;
+}
+
+.doctor-avatar img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  color: transparent; /* hides alt text so initials show while loading or broken */
+}
+
+.doctor-avatar-sm {
+  width: 32px;
+  height: 32px;
+  font-size: 0.75rem;
+}
+
+.doctor-avatar-xl {
+  width: 96px;
+  height: 96px;
+  font-size: 1.6rem;
+  box-shadow: 0 0 0 4px var(--surface), 0 0 0 5px var(--border);
+}
+
+.chip-row {
+  display: flex;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.chip {
+  padding: 0.15rem 0.6rem;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.doctor-profile-content {
+  display: block;
+  padding: 0;
+  overflow: hidden;
+}
+
+.doctor-hero {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(240px, 300px);
+  gap: 1.5rem;
+  align-items: start;
+  padding: 1.5rem;
+}
+
+.doctor-hero-main {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.doctor-hero-title {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.doctor-hero-title h2 {
+  font-size: 1.45rem;
+}
+
+.doctor-hero-facts {
+  color: var(--text-muted);
+  font-size: 0.92rem;
+}
+
+.doctor-hero-line {
+  display: flex;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+}
+
+.doctor-hero-line > span {
+  flex: none;
+  width: 52px;
+  color: var(--text-dim);
+}
+
+.doctor-hero-visits {
+  display: grid;
+  gap: 0.6rem;
+  padding: 1rem;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+.doctor-hero-fee {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.doctor-hero-fee span {
+  color: var(--text-muted);
+  font-size: 0.84rem;
+}
+
+.doctor-hero-fee strong {
+  font-size: 1.2rem;
+}
+
+.visit-list {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.visit-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  width: 100%;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.88rem;
+  text-align: left;
+}
+
+button.visit-item {
+  cursor: pointer;
+  transition: border-color var(--ease), background-color var(--ease);
+}
+
+button.visit-item:hover,
+button.visit-item.selected {
+  border-color: var(--primary);
+}
+
+button.visit-item.selected {
+  background: var(--primary-soft);
+}
+
+.visit-item span {
+  display: grid;
+}
+
+.visit-item small {
+  color: var(--text-dim);
+}
+
+.cell-with-avatar,
+.next-visit-doctor {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.next-visit-doctor > span:last-child {
+  display: grid;
+}
+
+.patient-appointment-open {
+  grid-template-columns: 150px auto minmax(0, 1fr) auto;
+}
+
+.ms-dialog-avatar {
+  flex: none;
+}
+
+.patient-dialog-header {
+  align-items: center;
+}
+
+.ms-dialog-heading {
+  flex: 1;
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .doctor-hero {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .doctor-hero-visits {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 640px) {
+  .doctor-hero {
+    grid-template-columns: 1fr;
+    padding: 1.1rem;
+  }
+
+  .patient-appointment-open {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .patient-appointment-open .patient-appointment-date {
+    grid-column: 1 / -1;
+  }
+}
+
+/* Doctor's own Profile page ------------------------------------------------ */
+.profile-identity {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  margin-bottom: 1.25rem;
+}
+
+.profile-photo {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 0.5rem;
+}
+
+.profile-photo-button {
+  padding: 0.25rem 0.7rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  font-size: 0.78rem;
+  cursor: pointer;
+  transition: background-color var(--ease);
+}
+
+.profile-photo-button:hover {
+  background: var(--surface-2);
+}
+
+.profile-identity-main {
+  display: grid;
+  flex: 1;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.profile-identity-main h2 {
+  font-size: 1.35rem;
+}
+
+.identity-facts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin: 0.25rem 0 0;
+}
+
+.identity-facts div {
+  min-width: 0;
+}
+
+.identity-facts dt {
+  color: var(--text-dim);
+  font-size: 0.76rem;
+}
+
+.identity-facts dd {
+  margin: 0;
+  overflow: hidden;
+  font-weight: 600;
+  font-size: 0.88rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+
+.profile-columns > .card + .card {
+  margin-top: 0;
+}
+
+.profile-preview .doctor-hero {
+  grid-template-columns: auto minmax(0, 1fr);
+  padding: 1.25rem;
+}
+
+.profile-preview .doctor-hero-visits {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 1100px) {
+  .profile-columns {
+    grid-template-columns: 1fr;
+  }
+
+  .identity-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .profile-identity {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .profile-preview .doctor-hero {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Doctor Schedule: polished agenda ----------------------------------------- */
+.schedule-stats {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-bottom: 1.25rem;
+}
+
+.stat-value-text {
+  font-size: 1.35rem;
+}
+
+.stat-next {
+  border-color: #b9ded9;
+  background: var(--primary-soft);
+}
+
+.schedule-legend {
+  display: flex;
+  gap: 0.9rem;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.schedule-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.legend-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+}
+
+.legend-dot.is-booked,
+.agenda-row.status-booked { --strip: var(--primary); }
+.legend-dot.is-full,
+.agenda-row.status-full { --strip: #0b4f49; }
+.legend-dot.is-open,
+.agenda-row.status-open { --strip: #8fd3c9; }
+.legend-dot.is-closed,
+.agenda-row.status-closed { --strip: var(--border-strong); }
+
+.legend-dot {
+  background: var(--strip);
+}
+
+.agenda-row {
+  position: relative;
+  padding-left: 1.4rem;
+}
+
+.agenda-row::before {
+  content: "";
+  position: absolute;
+  top: 0.7rem;
+  bottom: 0.7rem;
+  left: 0.55rem;
+  width: 4px;
+  border-radius: 4px;
+  background: var(--strip, var(--border));
+}
+
+.agenda-row.is-past {
+  background-color: var(--surface-2);
+}
+
+.agenda-row.is-past .agenda-type,
+.agenda-row.is-past .agenda-empty {
+  color: var(--text-muted);
+}
+
+.agenda-day-heading {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.agenda-day-heading .badge {
+  margin-left: 0.4rem;
+}
+
+.agenda-day-counts {
+  color: var(--text-dim);
+  font-weight: 500;
+}
+
+.agenda-day.is-today .agenda-day-heading {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.agenda-now {
+  position: relative;
+  height: 1.3rem;
+  margin: -0.65rem 0;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.agenda-now::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: 0;
+  left: 0;
+  border-top: 2px solid var(--danger);
+}
+
+.agenda-now span {
+  position: absolute;
+  top: 50%;
+  left: 1rem;
+  padding: 0 0.45rem;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.3rem;
+  transform: translateY(-50%);
+}
+
+.agenda-day > .agenda-now:first-child,
+.agenda-day-heading + .agenda-now {
+  margin-top: 0;
+}
+
+.agenda-day > .agenda-now:last-child {
+  margin-bottom: 0;
+}
+
+.patient-initials {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.agenda-patient {
+  border: 1px solid transparent;
+}
+
+.agenda-patient[data-row]:hover {
+  border-color: var(--border-strong);
+}
+
+@media (max-width: 1100px) {
+  .schedule-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .schedule-legend {
+    display: none;
+  }
+}

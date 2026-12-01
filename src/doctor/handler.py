@@ -35,7 +35,9 @@ from botocore.config import Config
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from shared.database import database_transaction, execute_query, execute_write
+from shared.photos import photo_url
 from read_api.service import local_day_utc_bounds, query_doctor_slots
+from shared.observability import instrument
 
 # ============================================================
 # LOGGING SETUP
@@ -356,15 +358,7 @@ def get_doctor_profile(doctor_id: str) -> dict[str, Any]:
     doctor["is_active"] = bool(doctor["is_active"])
     doctor["years_experience"] = int(doctor["years_experience"] or 0)
 
-    if doctor.get("photo_s3_key") and PROFILE_PHOTO_BUCKET:
-        doctor["photo_url"] = get_s3_client().generate_presigned_url(
-            "get_object",
-            Params={
-                "Bucket": PROFILE_PHOTO_BUCKET,
-                "Key": doctor["photo_s3_key"],
-            },
-            ExpiresIn=3600,
-        )
+    doctor["photo_url"] = photo_url(doctor.get("photo_s3_key"))
 
     return format_response(200, doctor)
 
@@ -1633,6 +1627,7 @@ def list_doctor_appointments(doctor_id: str, query_params: dict[str, str]) -> di
 # MAIN ENTRY POINT
 # ============================================================
 
+@instrument
 def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[str, Any]:
     """
     MediSlot Doctor Business Lambda entry point.

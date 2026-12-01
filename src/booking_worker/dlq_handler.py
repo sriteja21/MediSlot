@@ -12,6 +12,7 @@ from handler import (
 )
 from shared.booking import slot_sk_for
 from shared.database import execute_query
+from shared.observability import instrument
 
 logger = logging.getLogger()
 FAILURE_MESSAGE = "We could not complete your booking. Please try again."
@@ -26,6 +27,7 @@ def _appointment_status(appointment_id):
     return rows[0]["appointment_status"] if rows else None
 
 
+@instrument
 def lambda_handler(event, context):
     failures = []
     for record in event.get("Records", []):

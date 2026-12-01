@@ -36,8 +36,36 @@ MediSlot is an AWS-hosted doctor portal and appointment platform. The checked-in
 - **Waitlist.** An offer is only created for a held seat, and the promoter skips a held seat that already has a live offer, so one freed seat produces at most one live offer even if events are duplicated. Held seats are not bookable. Offer hold time is the `/MediSlot/{environment}/waitlist/hold-seconds` SSM parameter (120 seconds by default).
 - **Reschedule saga.** Validate, claim target seat, move the RDS row, release the original seat. If the release fails after retries, the saga reverts the row and releases the target seat, ending in `RescheduleCompensated`. Limits: same doctor, at most two reschedules, until six hours before the visit. Fault injection (`fail_at: "release_original"`) is honoured only when the stack runs with `EnableFaultInjection=true` (dev and test in CI; never prod).
 - **Email.** SES does not need a domain. In the SES sandbox, verify the sender (`SESFromEmail`) and each demo recipient. Unverified recipients are marked `UNDELIVERABLE` in the dispatch log and the booking still succeeds.
-- **Metrics.** `ReschedulesCompensated`, `WaitlistPromotions`, `OffersExpired`, and `NotificationsDispatched` in the `MediSlot` CloudWatch namespace (embedded metric format).
+- **Waitlist code ownership.** `src/shared/waitlist.py` holds only what several Lambdas use (table access, `hand_over_freed_seat`, `patient_holds_slot`). Join, leave, list and accept live in `src/patient/waitlist_actions.py`; offer creation in `src/waitlist_promoter`; expiry in `src/waitlist_sweeper`.
 - **Networking.** Lambdas run in private subnets and reach EventBridge and Step Functions through the `events` and `states` interface endpoints in the Network stack.
+
+## Observability
+
+- **One utility:** `src/shared/observability.py`, built on AWS Lambda Powertools, which is pip-installed into the shared layer from `src/shared/layer-requirements.txt`. Every handler is wrapped with `@instrument`.
+- **Logs** are JSON. They include `correlation_id`, `service` (from `MEDISLOT_SERVICE`), `function_name` and `xray_trace_id`. Existing `logging.getLogger` calls go through the same formatter.
+- **Correlation IDs** start in the portal (`X-Correlation-Id`, echoed in responses) or at API Gateway. They travel in the booking SQS body, every EventBridge `detail.correlation_id` and the reschedule saga input.
+- **Tracing:** X-Ray is active on API Gateway, every Lambda and the reschedule state machine, and every role can write traces.
+- **Metrics** go to the `medislot` namespace with an `Environment` dimension. Bounded extra dimensions are `Tier`, `Initiator` and `Source`.
+  - LoginSuccesses, LoginFailures, TokenValidationRejections
+  - AppointmentsBooked, BookingsRejectedFull, BookingConflictRetries
+  - ReschedulesSucceeded, CompensationPathEntries, ReschedulesCompensated
+  - CancellationsByTier, RefundAmountTotal
+  - WaitlistPromotions, WaitlistOffersAccepted, OffersExpired
+  - NotificationsDispatched
+  - Event counts, emitted when each event happens:
+    - SlotSeatsOpened (materialiser creates a bookable slot)
+    - SeatsHeld (a seat is held for the waitlist)
+    - AppointmentsCompleted
+    - NoShows (doctor-marked or automatic)
+  - Rates are computed on the dashboard with metric math over the same period, never by averaging stored percentages:
+    - booked share of opened seats = booked / opened
+    - no-show rate = no-shows / (no-shows + completed)
+- **Monitoring stack:** `infrastructure/cloudformation/monitoring-stack.yml` (stack `MediSlot-Monitoring-{env}`) owns:
+  - the `medislot-operations-{env}` dashboard
+  - all alarms: DLQ depth ×3, compensation, Slots conditional failures, API 5XX rate, RDS CPU > 70%, Lambda error rate per critical function, throttles, booking queue age, RDS storage, API p99 latency, reschedule failures
+  - the `MediSlot-Alarms-{env}` SNS topic with an email subscription
+  
+  Do not create alarms in the console.
 
 ## Tests
 
@@ -55,6 +83,7 @@ Configure these GitHub environment secrets:
 - `AWS_DEPLOYMENT_ROLE_ARN`: role assumed by the workflow. It needs CloudFormation deployment permissions, permission to write/delete the database SecureString parameter, and permission to upload SAM Lambda and EC2 artifacts to the environment's reports bucket.
 - `MEDISLOT_DB_MASTER_PASSWORD`: password for the RDS master account.
 - `AWS_REGION`: optional; defaults to `ap-south-1`.
+- `ALARM_EMAIL`: receives CloudWatch alarm notifications. Confirm the SNS subscription email once after the first deploy.
 
 Before deploying the application, provision SecureString parameters `/MediSlot/{environment}/auth/jwt-secret` and `/MediSlot/{environment}/database/application-credentials` in Systems Manager Parameter Store. The application stack creates the environment-specific refund policy parameter. The database credentials value must be JSON with `username` and `password`; CI writes the RDS master password to `/MediSlot/{environment}/database/master-password-secure` as a SecureString and removes the legacy plaintext parameter. The EC2 website does not require app-specific SSM parameters: bootstrap generates its Flask session key and a self-signed TLS certificate locally.
 

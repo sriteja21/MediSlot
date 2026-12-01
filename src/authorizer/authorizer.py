@@ -17,13 +17,13 @@ Expected JWT claims:
     jti  - Unique access-token identifier
 """
 
-import json
 import logging
 import time
 
 import jwt
 
 from shared.config import get_jwt_secret
+from shared.observability import instrument, record
 
 
 # ---------------------------------------------------------
@@ -47,14 +47,8 @@ def log_event(level, event_name, **details):
     Write structured JSON logs without recording JWTs,
     passwords, refresh tokens, or signing secrets.
     """
-    record = {
-        "event": event_name,
-        **details,
-    }
-
-    getattr(logger, level)(
-        json.dumps(record, default=str)
-    )
+    # Fields become top-level JSON keys next to correlation_id and trace id.
+    getattr(logger, level)(event_name, extra={"event": event_name, **details})
 
 
 # ---------------------------------------------------------
@@ -279,6 +273,7 @@ def required_role_from_method_arn(method_arn):
 # LAMBDA HANDLER
 # ---------------------------------------------------------
 
+@instrument
 def lambda_handler(event, context):
     """
     API Gateway TOKEN authorizer entry point.
@@ -313,6 +308,7 @@ def lambda_handler(event, context):
             request_id=request_id,
             error_type=type(exc).__name__,
         )
+        record("TokenValidationRejections")
         raise Exception("Unauthorized") from None
 
     user_id = claims["sub"]

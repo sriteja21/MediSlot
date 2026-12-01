@@ -4,13 +4,8 @@
 
 {% block page_content %}
 <section class="patient-screen" data-patient-page="doctor-profile" data-doctor-id="{{ doctor_id }}">
-  <header class="page-header">
-    <div>
-      <a class="patient-back-link" href="{{ url_for('patient_doctors') }}">&larr; Back to doctors</a>
-      <h1 class="page-title" id="doctorProfileTitle">Doctor details</h1>
-      <p class="page-subtitle" id="doctorProfileSubtitle">Choose a visit type and an open time.</p>
-    </div>
-  </header>
+  <a class="patient-back-link" href="{{ url_for('patient_doctors') }}">&larr; Back to doctors</a>
+  <h1 class="sr-only">Book a visit</h1>
 
   <div id="doctorProfileLoading" class="patient-loading"><span class="spinner"></span><span>Loading doctor profile...</span></div>
   <div id="doctorProfileError" class="patient-inline-error" role="alert" hidden></div>

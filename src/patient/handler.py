@@ -15,8 +15,10 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from shared.booking import calculate_refund, load_refund_policy, slot_sk_for
 from shared.database import execute_query, execute_write
-from shared.waitlist import accept_waitlist_offer, join_waitlist, list_waitlists, remove_waitlist
+from shared.photos import photo_url
+from waitlist_actions import accept_waitlist_offer, join_waitlist, list_waitlists, remove_waitlist
 from read_api.service import get_slot_by_id, slot_availability_state, slot_id_for_datetime
+from shared.observability import current_correlation_id, instrument
 
 
 logger = logging.getLogger(__name__)
@@ -203,7 +205,7 @@ def _submit_booking_request(
         BOOKING_QUEUE.send_message(
             QueueUrl=BOOKING_QUEUE_URL,
             MessageBody=json.dumps(
-                {"user_id": user_id, "scope_key": scope_key}
+                {"user_id": user_id, "scope_key": scope_key, "correlation_id": current_correlation_id()}
             ),
             MessageGroupId=f"{existing['doctor_id']}#{slot_sk_for(existing['consultation_type_id'], appointment_dt_utc)}",
             MessageDeduplicationId=scope_key,
@@ -268,6 +270,7 @@ def _list_doctors(query_params: dict[str, str]) -> dict[str, Any]:
                CONCAT_WS(' ', d.first_name, d.last_name) AS doctor_name,
                d.experience_years,
                d.timezone,
+               d.profile_image_key,
                h.name AS hospital_name,
                h.address AS hospital_address,
                TRIM(SUBSTRING_INDEX(SUBSTRING_INDEX(h.address, ',', -2), ',', 1)) AS city,
@@ -300,7 +303,7 @@ def _list_doctors(query_params: dict[str, str]) -> dict[str, Any]:
         sql += " AND h.address LIKE %s "
         params.append(f"%{city}%")
 
-    sql += " GROUP BY d.doctor_id, d.first_name, d.last_name, d.experience_years, d.timezone, h.name, h.address "
+    sql += " GROUP BY d.doctor_id, d.first_name, d.last_name, d.experience_years, d.timezone, d.profile_image_key, h.name, h.address "
     term_pattern = f"%{search_term}%"
     sql += """
         ORDER BY
@@ -327,6 +330,7 @@ def _list_doctors(query_params: dict[str, str]) -> dict[str, Any]:
     for row in rows:
         doctor = dict(row)
         doctor.pop("total_count", None)
+        doctor["photo_url"] = photo_url(doctor.pop("profile_image_key", None))
         doctors.append(doctor)
     return {"doctors": doctors, "total": total, "page": page, "limit": limit}
 
@@ -515,6 +519,7 @@ def _refund_preview(patient_id: str, appointment_id: str) -> tuple[int, dict[str
     }
 
 
+@instrument
 def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[str, Any]:
     event = event if isinstance(event, dict) else {}
     request_context = event.get("requestContext") or {}
@@ -613,6 +618,7 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
                 ) AS refund_amount,
                 catalog.name AS consultation_type,
                 CONCAT_WS(' ', d.first_name, d.last_name) AS doctor_name,
+                d.profile_image_key AS doctor_photo_key,
                 h.name AS hospital_name,
                 h.address AS hospital_city
             FROM appointments a
@@ -631,6 +637,14 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
             """,
             (patient_id,),
         )
+
+        # Sign each doctor's photo once, however many appointments they have.
+        signed: dict[str, str | None] = {}
+        for appointment in appointments:
+            key = appointment.pop("doctor_photo_key", None)
+            if key not in signed:
+                signed[key] = photo_url(key)
+            appointment["doctor_photo_url"] = signed[key]
 
         return _response(
             200,

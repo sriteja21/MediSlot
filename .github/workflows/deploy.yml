@@ -35,6 +35,7 @@ env:
   INIT_TEMPLATE: infrastructure/cloudformation/init-stack.yml
   APPLICATION_TEMPLATE: infrastructure/cloudformation/application-stack.yml
   EC2_TEMPLATE: infrastructure/cloudformation/ec2-app-stack.yml
+  MONITORING_TEMPLATE: infrastructure/cloudformation/monitoring-stack.yml
 
 # ============================================================
 # VALIDATE ALL TEMPLATES
@@ -51,7 +52,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install pytest
-        run: python -m pip install pytest boto3 PyMySQL
+        run: python -m pip install pytest boto3 PyMySQL -r src/shared/layer-requirements.txt
       - name: Run unit tests
         run: pytest tests/unit -q --junitxml=unit-results.xml
 
@@ -76,13 +77,18 @@ jobs:
           test -f src/shared/__init__.py
           test -f src/shared/config.py
           test -f src/shared/database.py
-          test -f src/shared/logging_utils.py
+          test -f src/shared/observability.py
+          test -f src/shared/layer-requirements.txt
           test -f src/read_api/__init__.py
           test -f src/read_api/service.py
 
           rm -rf "${LAYER_ROOT}"
           mkdir -p "${LAYER_PYTHON_DIR}"
           cp -R src/shared "${LAYER_PYTHON_DIR}/shared"
+          # Powertools (logging, tracing, metrics) for every function, built for
+          # the Lambda runtime platform rather than the CI runner.
+          python -m pip install --quiet             --requirement src/shared/layer-requirements.txt             --target "${LAYER_PYTHON_DIR}"             --platform manylinux2014_x86_64 --implementation cp --python-version 3.12             --only-binary=:all: --upgrade
+          rm -rf "${LAYER_PYTHON_DIR}/shared/layer-requirements.txt"
           mkdir -p "${LAYER_PYTHON_DIR}/read_api"
           cp src/read_api/__init__.py src/read_api/service.py "${LAYER_PYTHON_DIR}/read_api/"
 
@@ -112,7 +118,8 @@ jobs:
             "$IAM_TEMPLATE" \
             "$INIT_TEMPLATE" \
             "$APPLICATION_TEMPLATE" \
-            "$EC2_TEMPLATE"
+            "$EC2_TEMPLATE" \
+            "$MONITORING_TEMPLATE"
           do
             if [ ! -f "$template" ]; then
               echo "::error::Template not found: $template"
@@ -133,7 +140,8 @@ jobs:
             "$IAM_TEMPLATE" \
             "$INIT_TEMPLATE" \
             "$APPLICATION_TEMPLATE" \
-            "$EC2_TEMPLATE"
+            "$EC2_TEMPLATE" \
+            "$MONITORING_TEMPLATE"
           do
             echo "========================================"
             echo "Validating $template"
@@ -445,13 +453,18 @@ jobs:
           test -f src/shared/__init__.py
           test -f src/shared/config.py
           test -f src/shared/database.py
-          test -f src/shared/logging_utils.py
+          test -f src/shared/observability.py
+          test -f src/shared/layer-requirements.txt
           test -f src/read_api/__init__.py
           test -f src/read_api/service.py
 
           rm -rf "${LAYER_ROOT}"
           mkdir -p "${LAYER_PYTHON_DIR}"
           cp -R src/shared "${LAYER_PYTHON_DIR}/shared"
+          # Powertools (logging, tracing, metrics) for every function, built for
+          # the Lambda runtime platform rather than the CI runner.
+          python -m pip install --quiet             --requirement src/shared/layer-requirements.txt             --target "${LAYER_PYTHON_DIR}"             --platform manylinux2014_x86_64 --implementation cp --python-version 3.12             --only-binary=:all: --upgrade
+          rm -rf "${LAYER_PYTHON_DIR}/shared/layer-requirements.txt"
           mkdir -p "${LAYER_PYTHON_DIR}/read_api"
           cp src/read_api/__init__.py src/read_api/service.py "${LAYER_PYTHON_DIR}/read_api/"
 
@@ -688,6 +701,49 @@ jobs:
 # DEPLOYMENT SUMMARY
 # ============================================================
 
+  deploy-monitoring:
+    name: Deploy Monitoring (dashboard, alarms, SNS)
+    runs-on: ubuntu-latest
+    needs: deploy-application
+
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push'
+
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOYMENT_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy monitoring stack
+        shell: bash
+        env:
+          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
+        run: |
+          set -euo pipefail
+          ENVIRONMENT="${{ github.event.inputs.environment || 'dev' }}"
+          if [[ -z "${ALARM_EMAIL}" ]]; then
+            echo "::error::Set the ALARM_EMAIL environment secret; alarms are delivered to it through SNS."
+            exit 1
+          fi
+          aws cloudformation deploy \
+            --template-file "$MONITORING_TEMPLATE" \
+            --stack-name "MediSlot-Monitoring-${ENVIRONMENT}" \
+            --region "$AWS_REGION" \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides \
+              Environment="$ENVIRONMENT" \
+              AlarmEmail="$ALARM_EMAIL"
+          echo "Dashboard: https://${AWS_REGION}.console.aws.amazon.com/cloudwatch/home?region=${AWS_REGION}#dashboards/dashboard/medislot-operations-${ENVIRONMENT}"
+          echo "Confirm the SNS subscription email sent to the alarm address before alarms can be delivered."
+
   deployment-summary:
     name: MediSlot Deployment Summary
     runs-on: ubuntu-latest
@@ -699,6 +755,7 @@ jobs:
       - deploy-database-initializer
       - deploy-application
       - deploy-ec2-app
+      - deploy-monitoring
 
     if: >
       always() &&
@@ -780,7 +837,7 @@ jobs:
           role-to-assume: ${{ secrets.AWS_DEPLOYMENT_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
       - name: Install test tools
-        run: python -m pip install pytest boto3 PyMySQL
+        run: python -m pip install pytest boto3 PyMySQL -r src/shared/layer-requirements.txt
       - name: Run mandatory integration tests
         env:
           ENVIRONMENT: ${{ github.event.inputs.environment || 'dev' }}

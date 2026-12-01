@@ -1,0 +1,2 @@
+# Installed into the shared Lambda layer by the CI layer build.
+aws-lambda-powertools[tracer]==3.41.0

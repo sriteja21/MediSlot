@@ -8,6 +8,8 @@ from typing import Any
 from zoneinfo import ZoneInfoNotFoundError
 
 from shared.database import execute_query
+from shared.photos import photo_url
+from shared.observability import instrument
 
 if __package__:
     from .service import (
@@ -285,6 +287,8 @@ def _patient_doctor_profile(doctor_id: str) -> dict[str, Any] | None:
         return None
 
     doctor = dict(rows[0])
+    doctor["photo_url"] = photo_url(doctor.pop("profile_image_key", None))
+    doctor["languages"] = [item.strip() for item in str(doctor.get("languages") or "").split(",") if item.strip()]
     doctor["consultations"] = [
         {
             "consultation_type_id": row["consultation_type_id"],
@@ -304,6 +308,7 @@ def _patient_doctor_profile(doctor_id: str) -> dict[str, Any] | None:
     return doctor
 
 
+@instrument
 def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[str, Any]:
     event = event if isinstance(event, dict) else {}
     request_context = event.get("requestContext") or {}

@@ -6,6 +6,7 @@ from typing import Any
 from shared.booking import calculate_refund, load_refund_policy
 from shared.database import database_transaction, execute_query, execute_write
 from shared.notifications import publish_appointment_notification
+from shared.observability import instrument, record
 
 logger = logging.getLogger(__name__)
 BATCH_SIZE = 200
@@ -94,6 +95,11 @@ def _mark_no_shows() -> int:
                             (str(uuid.uuid4()), row["payment_id"], refund["refund_amount"]),
                         )
             changed += 1
+            tier = "FULL_REFUND" if refund["refund_percent"] >= 100 else "NO_REFUND" if refund["refund_percent"] <= 0 else "PARTIAL_REFUND"
+            record("CancellationsByTier", Tier=tier, Initiator="no_show")
+            record("NoShows")
+            if row["payment_id"] and float(refund["refund_amount"]) > 0:
+                record("RefundAmountTotal", float(refund["refund_amount"]), "None")
             publish_appointment_notification(
                 appointment_id=row["appointment_id"],
                 event_type="NO_SHOW",
@@ -107,6 +113,7 @@ def _mark_no_shows() -> int:
     return changed
 
 
+@instrument
 def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[str, Any]:
     reminders = sum(_send_reminders(event_type, column, window) for event_type, column, window in WINDOWS)
     no_shows = _mark_no_shows()

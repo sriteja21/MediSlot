@@ -13,9 +13,9 @@ from botocore.exceptions import ClientError
 
 from read_api.service import get_slot_by_id, release_slot_seat, reserve_slot_seat, slot_id_for_datetime
 from shared.database import database_transaction, execute_query
-from shared.metrics import emit_metric
 from shared.notifications import publish_appointment_notification
 from shared.waitlist import hand_over_freed_seat
+from shared.observability import instrument, record
 
 logger = logging.getLogger(__name__)
 MAX_RESCHEDULES = 2
@@ -103,7 +103,7 @@ def claim_target(ctx: dict[str, Any]) -> dict[str, Any]:
     return {"target_claimed": True}
 
 
-def _move(ctx: dict[str, Any], *, forward: bool) -> None:
+def _move(ctx: dict[str, Any], *, forward: bool, strict: bool = True) -> int:
     to_time, to_type = (ctx["new_datetime"], ctx["new_consultation_type_id"]) if forward else (
         ctx["original_datetime"], ctx["original_consultation_type_id"])
     from_time, from_type = (ctx["original_datetime"], ctx["original_consultation_type_id"]) if forward else (
@@ -121,8 +121,9 @@ def _move(ctx: dict[str, Any], *, forward: bool) -> None:
                       AND appointment_datetime = %s AND consultation_type_id = %s""",
                 (_mysql(to_time), to_type, ctx["appointment_id"], _mysql(from_time), from_type),
             )
-            if cursor.rowcount != 1:
+            if strict and cursor.rowcount != 1:
                 raise RescheduleRejected("Appointment changed while rescheduling")
+            return cursor.rowcount
 
 
 def move_appointment(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -144,19 +145,35 @@ def release_original(ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 def revert_appointment(ctx: dict[str, Any]) -> dict[str, Any]:
-    _move(ctx, forward=False)
-    emit_metric("ReschedulesCompensated")
-    return {"reverted": True}
+    """Move the row back. Safe to retry: an already-reverted row counts as done."""
+    if _move(ctx, forward=False, strict=False) == 1:
+        record("CompensationPathEntries")
+        return {"reverted": True}
+    rows = execute_query(
+        """SELECT 1 FROM appointments WHERE appointment_id = %s
+           AND appointment_datetime = %s AND consultation_type_id = %s LIMIT 1""",
+        (ctx["appointment_id"], _mysql(ctx["original_datetime"]), ctx["original_consultation_type_id"]),
+    )
+    if not rows:
+        raise RuntimeError("Appointment is neither at the new nor the original time; cannot revert.")
+    return {"reverted": True, "already": True}
 
 
 def release_target(ctx: dict[str, Any]) -> dict[str, Any]:
     target = get_slot_by_id(ctx["target_slot_id"])
     if target:
         release_slot_seat(target)
+    phase = ctx.get("phase")
+    if phase == "after_revert":
+        record("ReschedulesCompensated")
+    elif phase == "after_move_failure":
+        # The seat was claimed but the row never moved: also a compensation path.
+        record("CompensationPathEntries")
     return {"target_released": bool(target)}
 
 
 def publish_rescheduled(ctx: dict[str, Any]) -> dict[str, Any]:
+    record("ReschedulesSucceeded")
     count = int(ctx["reschedule_count"]) + 1
     try:
         publish_appointment_notification(
@@ -184,6 +201,7 @@ ACTIONS = {
 }
 
 
+@instrument
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     action = str(event.get("action") or "")
     data = event.get("input") or {}
@@ -191,5 +209,5 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         return validate(data)
     if action not in ACTIONS:
         raise ValueError(f"Unknown reschedule action: {action}")
-    ctx = {**data, **(data.get("ctxValidate") or {})}
+    ctx = {**data, **(data.get("ctxValidate") or {}), "phase": event.get("phase")}
     return ACTIONS[action](ctx)

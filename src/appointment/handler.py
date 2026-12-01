@@ -29,6 +29,7 @@ from shared.database import database_transaction, execute_query
 from shared.notifications import publish_appointment_notification
 from shared.waitlist import hand_over_freed_seat
 from read_api.service import get_slot_by_id, slot_id_for_datetime
+from shared.observability import current_correlation_id, instrument, record
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -84,6 +85,18 @@ def _load_appointment(appointment_id: str, role: str, actor_id: str) -> dict[str
     return appointment
 
 
+def refund_tier(percent: Any) -> str:
+    """Bounded metric dimension for the refund policy outcome."""
+    value = int(percent or 0)
+    return "FULL_REFUND" if value >= 100 else "NO_REFUND" if value <= 0 else "PARTIAL_REFUND"
+
+
+def record_cancellation(initiator: str, refund: dict[str, Any], paid: bool) -> None:
+    record("CancellationsByTier", Tier=refund_tier(refund["refund_percent"]), Initiator=initiator)
+    if paid and float(refund["refund_amount"]) > 0:
+        record("RefundAmountTotal", float(refund["refund_amount"]), "None")
+
+
 def _close_appointment(appt: dict[str, Any], status: str, refund: dict[str, Any] | None,
                        extra_sql: str | None = None) -> None:
     """Move a CONFIRMED appointment to a final status, writing the refund row if any."""
@@ -135,6 +148,7 @@ def cancel_appointment(appointment_id: str, role: str, actor_id: str) -> tuple[i
     )
     status = CANCEL_STATUS[role]
     _close_appointment(appt, status, refund)
+    record_cancellation(role, refund, bool(appt.get("payment_id")))
 
     try:
         slot = get_slot_by_id(slot_id_for_datetime(str(appt["consultation_type_id"]), start))
@@ -179,6 +193,7 @@ def complete_appointment(appointment_id: str, doctor_id: str) -> tuple[int, dict
         "UPDATE payments SET payment_status = 'SUCCESS' "
         "WHERE appointment_id = %s AND payment_status = 'INITIATED'",
     )
+    record("AppointmentsCompleted")
     return 200, {"appointment_id": appointment_id, "status": "COMPLETED"}
 
 
@@ -191,6 +206,8 @@ def mark_no_show(appointment_id: str, doctor_id: str) -> tuple[int, dict[str, An
         cancellation_by="no_show", policy=load_refund_policy(),
     )
     _close_appointment(appt, "NO_SHOW", refund)
+    record_cancellation("no_show", refund, bool(appt.get("payment_id")))
+    record("NoShows")
     _notify(appt, "NO_SHOW", "Your appointment was marked as missed.")
     return 200, {"appointment_id": appointment_id, "status": "NO_SHOW",
                  "refund_amount": refund["refund_amount"]}
@@ -226,6 +243,7 @@ def start_reschedule(appointment_id: str, patient_id: str, body: dict[str, Any])
         return 409, {"message": f"An appointment can be rescheduled at most {MAX_RESCHEDULES} times."}
 
     saga_input = {
+        "correlation_id": current_correlation_id(),
         "appointment_id": appointment_id,
         "patient_id": patient_id,
         "new_consultation_type_id": consultation_type_id,
@@ -276,6 +294,7 @@ def _route(event: dict[str, Any]) -> tuple[str, list[str]]:
     return method, parts
 
 
+@instrument
 def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[str, Any]:
     event = event if isinstance(event, dict) else {}
     method, parts = _route(event)
