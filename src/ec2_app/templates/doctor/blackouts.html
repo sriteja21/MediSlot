@@ -10,7 +10,7 @@
     <div class="page-header">
       <div>
         <h1 class="page-title">Days off</h1>
-        <p class="page-subtitle">No slots are offered on these days. Existing bookings must be cancelled first.</p>
+        <p class="page-subtitle">No slots are offered on these days. If bookings exist, you can cancel them and add the day off in one step.</p>
       </div>
       <button type="button" class="btn btn-primary" id="addBlackoutButton">Add day off</button>
     </div>
@@ -139,7 +139,12 @@
       body: payload ? JSON.stringify(payload) : undefined,
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || data.message || 'The request failed.');
+    if (!response.ok) {
+      const error = new Error(data.error || data.message || 'The request failed.');
+      error.data = data;
+      error.status = response.status;
+      throw error;
+    }
     return data;
   }
 
@@ -148,13 +153,42 @@
     const button = document.getElementById('addBlackoutSubmitBtn');
     button.disabled = true;
     const date = document.getElementById('blackoutDateInput').value;
+    const reason = document.getElementById('blackoutReason').value.trim() || 'Unavailable';
     try {
-      await postJson('/doctor/blackouts/create', {
-        blackout_date: date,
-        reason: document.getElementById('blackoutReason').value.trim() || 'Unavailable',
-      });
+      let data;
+      try {
+        data = await postJson('/doctor/blackouts/create', {
+          blackout_date: date,
+          reason,
+        });
+      } catch (error) {
+        if (error.data?.code !== 'appointments_require_confirmation') throw error;
+        const appointmentCount = Number(error.data.appointment_count) || 0;
+        const confirmed = await MediSlotDialog.confirm({
+          title: 'Bookings on this date',
+          message: `${appointmentCount} booked appointment${appointmentCount === 1 ? '' : 's'} overlap ${formatDate(date)}. Cancel them as cancelled by the doctor and add this day off? A full refund will be initiated for successful payments.`,
+          confirmLabel: 'Cancel appointments and add day off',
+          cancelLabel: 'Keep bookings',
+          tone: 'danger',
+        });
+        if (!confirmed) return;
+        data = await postJson('/doctor/blackouts/create', {
+          blackout_date: date,
+          reason,
+          confirm_cancel_appointments: true,
+        });
+      }
+
       closeModal();
-      showAlert(`${formatDate(date)} is now a day off.`);
+      const cancelled = Number(data.appointments_cancelled) || 0;
+      const refund = Number(data.refund_amount) || 0;
+      const cancellationSummary = cancelled
+        ? ` ${cancelled} appointment${cancelled === 1 ? '' : 's'} cancelled; INR ${refund.toFixed(2)} in refunds initiated.`
+        : '';
+      const handoverWarning = Number(data.seat_handover_failures) > 0
+        ? ` ${data.seat_handover_failures} seat hand-over(s) need reconciliation.`
+        : '';
+      showAlert(`${formatDate(date)} is now a day off.${cancellationSummary}${handoverWarning}`);
       loadBlackouts();
     } catch (error) {
       document.getElementById('blackoutError').textContent = error.message;

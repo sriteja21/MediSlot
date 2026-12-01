@@ -31,8 +31,10 @@ import pymysql
 from botocore.config import Config
 
 from shared.database import database_transaction, execute_query, execute_write
+from shared.notifications import publish_appointment_notification
 from shared.photos import photo_url
-from shared.slots import local_day_utc_bounds, query_doctor_slots
+from shared.slots import get_slot_by_id, local_day_utc_bounds, query_doctor_slots, slot_id_for_datetime
+from shared.waitlist import hand_over_freed_seat
 from shared.observability import instrument
 
 # ============================================================
@@ -874,15 +876,19 @@ def _blackout_appointment_conflicts(
     doctor_id: str,
     start_utc: datetime,
     end_utc: datetime,
+    *,
+    cursor: Any = None,
 ) -> list[dict[str, Any]]:
-    return execute_query(
-        """
-        SELECT a.appointment_datetime, a.consultation_type_id
+    query = """
+        SELECT a.appointment_id, a.patient_id, a.appointment_datetime,
+               a.consultation_type_id, p.payment_id, p.payment_status,
+               p.amount AS payment_amount
         FROM appointments a
         JOIN consultation_types ct
           ON ct.consultation_type_id = a.consultation_type_id
         JOIN consultation_catalog catalog
           ON catalog.consultation_type_id = ct.catalog_type_id
+        LEFT JOIN payments p ON p.appointment_id = a.appointment_id
         WHERE a.doctor_id = %s
           AND a.appointment_status IN ('PENDING', 'CONFIRMED')
           AND a.appointment_datetime < %s
@@ -891,13 +897,16 @@ def _blackout_appointment_conflicts(
               INTERVAL catalog.duration_minutes MINUTE
           ) > %s
         ORDER BY a.appointment_datetime ASC
-        """,
-        (
-            doctor_id,
-            end_utc.replace(tzinfo=None),
-            start_utc.replace(tzinfo=None),
-        ),
+    """
+    parameters = (
+        doctor_id,
+        end_utc.replace(tzinfo=None),
+        start_utc.replace(tzinfo=None),
     )
+    if cursor is None:
+        return execute_query(query, parameters)
+    cursor.execute(query + " FOR UPDATE", parameters)
+    return list(cursor.fetchall())
 
 
 def create_availability(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -1196,8 +1205,9 @@ def list_blackouts(doctor_id: str, query_params: dict[str, str]) -> dict[str, An
 def create_blackout(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
     """
     POST /doctors/me/blackouts
-    Add a blackout date (blackout_date YYYY-MM-DD, optional reason).
-    Checks for duplicate date using SELECT before INSERT, returns 409 if duplicate.
+    Add a blackout date, optionally cancelling overlapping bookings by consent.
+    Cancellation, successful-payment refunds, and blackout creation share one
+    database transaction; slot hand-over and notifications follow the commit.
     """
     blackout_date_raw = body.get("blackout_date")
     if not isinstance(blackout_date_raw, str) or not blackout_date_raw.strip():
@@ -1226,48 +1236,142 @@ def create_blackout(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
     start_utc = local_start.astimezone(timezone.utc).replace(tzinfo=None)
     end_utc = local_end.astimezone(timezone.utc).replace(tzinfo=None)
 
-    # MySQL has no exclusion constraint, so reject intersecting ranges here.
-    existing = execute_query(
-        """
-        SELECT blackout_id AS id, start_datetime, end_datetime
-        FROM blackout_dates
-        WHERE doctor_id = %s AND start_datetime < %s AND end_datetime > %s
-        LIMIT 1
-        """,
-        (doctor_id, end_utc, start_utc),
-    )
-    if existing:
+    blackout_id = str(uuid.uuid4())
+    confirm_appointments = body.get("confirm_cancel_appointments") is True
+    cancelled_appointments: list[dict[str, Any]] = []
+    duplicate_blackout = False
+    conflict_count = 0
+    refund_total = Decimal("0.00")
+    with database_transaction() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT blackout_id AS id
+                FROM blackout_dates
+                WHERE doctor_id = %s AND start_datetime < %s AND end_datetime > %s
+                LIMIT 1 FOR UPDATE
+                """,
+                (doctor_id, end_utc, start_utc),
+            )
+            duplicate_blackout = bool(cursor.fetchall())
+            if not duplicate_blackout:
+                cancelled_appointments = _blackout_appointment_conflicts(
+                    doctor_id,
+                    start_utc,
+                    end_utc,
+                    cursor=cursor,
+                )
+                conflict_count = len(cancelled_appointments)
+
+                if not conflict_count or confirm_appointments:
+                    for appointment in cancelled_appointments:
+                        cursor.execute(
+                            """
+                            UPDATE appointments
+                            SET appointment_status = 'CANCELLED_BY_DOCTOR',
+                                cancelled_at = UTC_TIMESTAMP(3)
+                            WHERE appointment_id = %s
+                              AND appointment_status IN ('PENDING', 'CONFIRMED')
+                            """,
+                            (appointment["appointment_id"],),
+                        )
+                        if cursor.rowcount != 1:
+                            raise RuntimeError(
+                                "An appointment changed while the blackout was being created."
+                            )
+
+                        if (
+                            appointment.get("payment_id")
+                            and appointment.get("payment_status") == "SUCCESS"
+                        ):
+                            amount = Decimal(str(appointment.get("payment_amount") or 0))
+                            if amount > 0:
+                                cursor.execute(
+                                    """
+                                    INSERT INTO refunds
+                                        (refund_id, payment_id, refund_amount, refund_status)
+                                    VALUES (%s, %s, %s, 'PENDING')
+                                    """,
+                                    (
+                                        str(uuid.uuid4()),
+                                        appointment["payment_id"],
+                                        amount,
+                                    ),
+                                )
+                                refund_total += amount
+
+                    cursor.execute(
+                        """
+                        INSERT INTO blackout_dates
+                            (blackout_id, doctor_id, start_datetime, end_datetime, reason)
+                        VALUES (%s, %s, %s, %s, %s)
+                        """,
+                        (blackout_id, doctor_id, start_utc, end_utc, clean_reason),
+                    )
+
+    if duplicate_blackout:
         return format_response(
             409,
             {"error": f"{b_date.strftime('%a %d %b %Y')} is already a day off."},
         )
-
-    occupied_appointments = _blackout_appointment_conflicts(
-        doctor_id,
-        start_utc,
-        end_utc,
-    )
-    if occupied_appointments:
+    if conflict_count and not confirm_appointments:
         return format_response(
             409,
             {
+                "code": "appointments_require_confirmation",
+                "appointment_count": conflict_count,
                 "error": (
-                    f"You have {len(occupied_appointments)} "
-                    f"booking{'s' if len(occupied_appointments) != 1 else ''} on "
-                    f"{b_date.strftime('%a %d %b %Y')}. "
-                    "Cancel them from Appointments first, then add the day off."
-                )
+                    f"{conflict_count} appointment"
+                    f"{'s' if conflict_count != 1 else ''} overlap "
+                    f"{b_date.strftime('%a %d %b %Y')}."
+                ),
             },
         )
 
-    blackout_id = str(uuid.uuid4())
-    execute_write(
-        """
-        INSERT INTO blackout_dates (blackout_id, doctor_id, start_datetime, end_datetime, reason)
-        VALUES (%s, %s, %s, %s, %s)
-        """,
-        (blackout_id, doctor_id, start_utc, end_utc, clean_reason),
-    )
+    handover_failures = 0
+    for appointment in cancelled_appointments:
+        appointment_start = appointment["appointment_datetime"]
+        if appointment_start.tzinfo is None:
+            appointment_start = appointment_start.replace(tzinfo=timezone.utc)
+        try:
+            slot_id = slot_id_for_datetime(
+                str(appointment["consultation_type_id"]),
+                appointment_start,
+            )
+            slot = get_slot_by_id(slot_id)
+            if slot:
+                hand_over_freed_seat(slot)
+            else:
+                handover_failures += 1
+                logger.warning(
+                    "Slot for blackout-cancelled appointment %s is missing.",
+                    appointment["appointment_id"],
+                )
+        except Exception:
+            handover_failures += 1
+            logger.exception(
+                "Seat hand-over failed for blackout-cancelled appointment %s.",
+                appointment["appointment_id"],
+            )
+        try:
+            publish_appointment_notification(
+                appointment_id=str(appointment["appointment_id"]),
+                event_type="APPOINTMENT_CANCELLED_BY_DOCTOR",
+                patient_id=str(appointment["patient_id"]),
+                consultation_type_id=str(appointment["consultation_type_id"]),
+                appointment_datetime=appointment_start,
+                message=(
+                    "Your doctor cancelled this appointment because they are "
+                    "unavailable on this date. A full refund has been initiated "
+                    "for successful payments."
+                ),
+            )
+        except Exception:
+            logger.exception(
+                "Cancellation notification failed for appointment %s.",
+                appointment["appointment_id"],
+            )
+
     trigger_slot_materialisation(doctor_id)
 
     created_blackout = {
@@ -1275,6 +1379,9 @@ def create_blackout(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
         "doctor_id": doctor_id,
         "blackout_date": b_date.isoformat(),
         "reason": clean_reason,
+        "appointments_cancelled": len(cancelled_appointments),
+        "refund_amount": refund_total,
+        "seat_handover_failures": handover_failures,
     }
     return format_response(201, created_blackout)
 

@@ -2,7 +2,8 @@
 
 import importlib.util
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
@@ -69,6 +70,94 @@ def test_unknown_appointment_view_is_rejected():
 
 def test_appointments_route_is_registered():
     assert doctor.parse_route("/dev/doctors/me/appointments") == ("/doctors/me/appointments", None)
+
+
+def _blackout_transaction(appointments):
+    connection = mock.MagicMock()
+    cursor = mock.MagicMock()
+    cursor.fetchall.side_effect = [[], appointments]
+    cursor.rowcount = 1
+    connection.cursor.return_value.__enter__.return_value = cursor
+    transaction = mock.MagicMock()
+    transaction.__enter__.return_value = connection
+    transaction.__exit__.return_value = False
+    return transaction, cursor
+
+
+def _blackout_body(**overrides):
+    return {
+        "blackout_date": "2026-12-10",
+        "reason": "Unavailable",
+        **overrides,
+    }
+
+
+def test_create_blackout_asks_confirmation_when_bookings_overlap():
+    appointment = {
+        "appointment_id": "a1",
+        "patient_id": "p1",
+        "appointment_datetime": datetime(2026, 12, 10, 10, tzinfo=timezone.utc),
+        "consultation_type_id": "ct1",
+        "payment_id": None,
+        "payment_status": None,
+        "payment_amount": None,
+    }
+    transaction, cursor = _blackout_transaction([appointment])
+    with mock.patch.object(doctor, "execute_query", return_value=[{"timezone": "UTC"}]), \
+         mock.patch.object(doctor, "ZoneInfo", return_value=timezone.utc), \
+         mock.patch.object(doctor, "database_transaction", return_value=transaction):
+        response = doctor.create_blackout("d1", _blackout_body())
+
+    body = json.loads(response["body"])
+    assert response["statusCode"] == 409
+    assert body["code"] == "appointments_require_confirmation"
+    assert body["appointment_count"] == 1
+    assert not any("INSERT INTO blackout_dates" in call.args[0] for call in cursor.execute.call_args_list)
+
+
+def test_confirmed_blackout_cancels_bookings_and_refunds_successful_payments():
+    paid_appointment = {
+        "appointment_id": "a1",
+        "patient_id": "p1",
+        "appointment_datetime": datetime(2026, 12, 10, 10, tzinfo=timezone.utc),
+        "consultation_type_id": "ct1",
+        "payment_id": "pay1",
+        "payment_status": "SUCCESS",
+        "payment_amount": Decimal("125.50"),
+    }
+    unpaid_appointment = {
+        "appointment_id": "a2",
+        "patient_id": "p2",
+        "appointment_datetime": datetime(2026, 12, 10, 11, tzinfo=timezone.utc),
+        "consultation_type_id": "ct1",
+        "payment_id": "pay2",
+        "payment_status": "INITIATED",
+        "payment_amount": Decimal("80.00"),
+    }
+    transaction, cursor = _blackout_transaction([paid_appointment, unpaid_appointment])
+    with mock.patch.object(doctor, "execute_query", return_value=[{"timezone": "UTC"}]), \
+         mock.patch.object(doctor, "ZoneInfo", return_value=timezone.utc), \
+         mock.patch.object(doctor, "database_transaction", return_value=transaction), \
+         mock.patch.object(doctor, "get_slot_by_id", return_value={"slot_id": "ct1#1"}), \
+         mock.patch.object(doctor, "hand_over_freed_seat") as hand_over, \
+         mock.patch.object(doctor, "publish_appointment_notification") as notify, \
+         mock.patch.object(doctor, "trigger_slot_materialisation"):
+        response = doctor.create_blackout(
+            "d1",
+            _blackout_body(confirm_cancel_appointments=True),
+        )
+
+    body = json.loads(response["body"])
+    assert response["statusCode"] == 201
+    assert body["appointments_cancelled"] == 2
+    assert body["refund_amount"] == 125.5
+    assert body["seat_handover_failures"] == 0
+    statements = [call.args[0] for call in cursor.execute.call_args_list]
+    assert sum("UPDATE appointments" in statement for statement in statements) == 2
+    assert sum("INSERT INTO refunds" in statement for statement in statements) == 1
+    assert sum("INSERT INTO blackout_dates" in statement for statement in statements) == 1
+    assert hand_over.call_count == 2
+    assert notify.call_count == 2
 
 
 def test_completed_and_no_show_visits_are_counted():
