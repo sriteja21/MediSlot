@@ -546,7 +546,7 @@ Resources:
   # DYNAMODB TABLE 6: NOTIFICATIONS
   # ==========================================================
 
-  # Notification history with a sparse retry index for unsent items.
+  # Notification history and SNS dispatch log.
 
   MediSlotNotificationsTable:
     Type: AWS::DynamoDB::Table
@@ -559,26 +559,12 @@ Resources:
           AttributeType: S
         - AttributeName: notification_id
           AttributeType: S
-        - AttributeName: retry_shard
-          AttributeType: S
-        - AttributeName: next_attempt_at
-          AttributeType: N
 
       KeySchema:
         - AttributeName: recipient_user_id
           KeyType: HASH
         - AttributeName: notification_id
           KeyType: RANGE
-
-      GlobalSecondaryIndexes:
-        - IndexName: gsi_retry
-          KeySchema:
-            - AttributeName: retry_shard
-              KeyType: HASH
-            - AttributeName: next_attempt_at
-              KeyType: RANGE
-          Projection:
-            ProjectionType: ALL
 
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true

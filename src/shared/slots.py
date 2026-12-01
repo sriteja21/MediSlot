@@ -89,6 +89,21 @@ def get_slot_by_id(slot_id: str, *, table: Any = None) -> dict[str, Any] | None:
         query_args["ExclusiveStartKey"] = last_key
 
 
+def get_slot_by_key(
+    doctor_id: str,
+    slot_sk: str,
+    *,
+    table: Any = None,
+) -> dict[str, Any] | None:
+    """Fetch a slot by its primary key using a strongly consistent read."""
+    slot_table = table if table is not None else get_slots_table()
+    response = slot_table.get_item(
+        Key={"doctor_id": str(doctor_id), "slot_sk": str(slot_sk)},
+        ConsistentRead=True,
+    )
+    return response.get("Item")
+
+
 def free_seats(capacity: Any, booked_count: Any, held_count: Any = 0) -> int:
     """Calculate unoccupied seats using capacity minus booked and held seats."""
     return int(capacity or 0) - int(booked_count or 0) - int(held_count or 0)
@@ -159,6 +174,11 @@ def slot_sort_key(slot_id: str) -> str:
     """Build the DynamoDB range key expected by the existing Slots table."""
     consultation_type_id, raw_epoch = slot_id.rsplit("#", 1)
     return f"{int(raw_epoch)}#{consultation_type_id}"
+
+
+def slot_sk_for(consultation_type_id: str, start: datetime) -> str:
+    """Build the Slots table range key for a consultation and UTC start."""
+    return f"{int(to_utc_datetime(start).timestamp())}#{consultation_type_id}"
 
 
 def slot_table_key(slot: dict[str, Any]) -> dict[str, str]:

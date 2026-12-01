@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from shared.booking import calculate_refund, load_refund_policy
+from shared.refunds import calculate_refund, load_refund_policy
 from shared.database import database_transaction, execute_query, execute_write
 from shared.notifications import publish_appointment_notification
 from shared.observability import instrument, record
@@ -23,7 +23,11 @@ WINDOWS = [
 ]
 
 
-def _send_reminders(event_type: str, column: str, window_sql: str) -> int:
+def _send_reminders(
+    event_type: str,
+    column: str,
+    window_sql: str,
+) -> tuple[int, list[str]]:
     rows = execute_query(
         f"""SELECT appointment_id, patient_id, consultation_type_id, appointment_datetime
             FROM appointments
@@ -34,6 +38,7 @@ def _send_reminders(event_type: str, column: str, window_sql: str) -> int:
         (BATCH_SIZE,),
     )
     sent = 0
+    failures: list[str] = []
     for row in rows:
         try:
             start = row["appointment_datetime"]
@@ -55,25 +60,29 @@ def _send_reminders(event_type: str, column: str, window_sql: str) -> int:
             )
             sent += 1
         except Exception:
+            failures.append(str(row.get("appointment_id", "unknown")))
             logger.exception("Reminder failed for %s.", row["appointment_id"])
-    return sent
+    return sent, failures
 
 
-def _mark_no_shows() -> int:
+def _mark_no_shows() -> tuple[int, list[str]]:
     """Close CONFIRMED appointments that ended without the doctor closing them."""
     rows = execute_query(
-        """SELECT a.appointment_id, a.patient_id, a.consultation_type_id, a.appointment_datetime,
+                """SELECT a.appointment_id, a.patient_id, a.consultation_type_id, a.appointment_datetime,
                   p.payment_id, COALESCE(p.amount, ct.fee) AS fee_amount
            FROM appointments a
            JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
+                     JOIN consultation_catalog catalog ON catalog.consultation_type_id = ct.catalog_type_id
            LEFT JOIN payments p ON p.appointment_id = a.appointment_id
            WHERE a.appointment_status = 'CONFIRMED'
-             AND a.appointment_datetime < UTC_TIMESTAMP(3) - INTERVAL %s MINUTE
+                         AND DATE_ADD(a.appointment_datetime, INTERVAL catalog.duration_minutes MINUTE)
+                                 < UTC_TIMESTAMP(3) - INTERVAL %s MINUTE
            ORDER BY a.appointment_datetime LIMIT %s""",
         (NO_SHOW_GRACE_MINUTES, BATCH_SIZE),
     )
     policy = load_refund_policy() if rows else None
     changed = 0
+    failures: list[str] = []
     for row in rows:
         start = row["appointment_datetime"].replace(tzinfo=timezone.utc)
         try:
@@ -109,12 +118,32 @@ def _mark_no_shows() -> int:
                 message="Your appointment was marked as missed.",
             )
         except Exception:
+            failures.append(str(row.get("appointment_id", "unknown")))
             logger.exception("No-show update failed for %s.", row["appointment_id"])
-    return changed
+    return changed, failures
 
 
 @instrument
 def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[str, Any]:
-    reminders = sum(_send_reminders(event_type, column, window) for event_type, column, window in WINDOWS)
-    no_shows = _mark_no_shows()
+    reminders = 0
+    no_shows = 0
+    failures: list[str] = []
+    for event_type, column, window in WINDOWS:
+        try:
+            count, row_failures = _send_reminders(event_type, column, window)
+            reminders += count
+            failures.extend(f"{event_type}:{appointment_id}" for appointment_id in row_failures)
+        except Exception as exc:
+            logger.exception("Reminder phase %s failed.", event_type)
+            failures.append(f"{event_type}:phase:{exc}")
+    try:
+        no_shows, row_failures = _mark_no_shows()
+        failures.extend(f"NO_SHOW:{appointment_id}" for appointment_id in row_failures)
+    except Exception as exc:
+        logger.exception("No-show phase failed.")
+        failures.append(f"NO_SHOW:phase:{exc}")
+    if failures:
+        raise RuntimeError(
+            f"Reminder/no-show run completed with {len(failures)} failure(s)."
+        )
     return {"reminders_sent": reminders, "no_shows_marked": no_shows}

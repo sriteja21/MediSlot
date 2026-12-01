@@ -52,7 +52,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install pytest
-        run: python -m pip install pytest boto3 PyMySQL -r src/shared/layer-requirements.txt
+        run: python -m pip install pytest boto3 -r src/shared/layer-requirements.txt
       - name: Run unit tests
         run: pytest tests/unit -q --junitxml=unit-results.xml
 
@@ -69,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Keep src/shared and src/read_api as the source of truth. Generate the layer package
+          # Keep src/shared as the source of truth. Generate the layer package
           # at the repository root, matching ContentUri in application-stack.yml.
           LAYER_ROOT="${GITHUB_WORKSPACE}/.build/lambda-layers/shared-python"
           LAYER_PYTHON_DIR="${LAYER_ROOT}/python"
@@ -79,8 +79,7 @@ jobs:
           test -f src/shared/database.py
           test -f src/shared/observability.py
           test -f src/shared/layer-requirements.txt
-          test -f src/read_api/__init__.py
-          test -f src/read_api/service.py
+          test -f src/shared/slots.py
 
           rm -rf "${LAYER_ROOT}"
           mkdir -p "${LAYER_PYTHON_DIR}"
@@ -89,13 +88,10 @@ jobs:
           # the Lambda runtime platform rather than the CI runner.
           python -m pip install --quiet             --requirement src/shared/layer-requirements.txt             --target "${LAYER_PYTHON_DIR}"             --platform manylinux2014_x86_64 --implementation cp --python-version 3.12             --only-binary=:all: --upgrade
           rm -rf "${LAYER_PYTHON_DIR}/shared/layer-requirements.txt"
-          mkdir -p "${LAYER_PYTHON_DIR}/read_api"
-          cp src/read_api/__init__.py src/read_api/service.py "${LAYER_PYTHON_DIR}/read_api/"
-
           echo "Prepared shared layer package: ${LAYER_ROOT}"
           find "${LAYER_PYTHON_DIR}/shared" -maxdepth 1 -type f -print
           test -f "${LAYER_PYTHON_DIR}/shared/__init__.py"
-          test -f "${LAYER_PYTHON_DIR}/read_api/service.py"
+          test -f "${LAYER_PYTHON_DIR}/shared/slots.py"
 
       - name: Configure Python
         uses: actions/setup-python@v5
@@ -161,6 +157,15 @@ jobs:
           sam validate \
             --template-file "$APPLICATION_TEMPLATE" \
             --region "$AWS_REGION"
+
+      - name: Upload prepared shared layer
+        uses: actions/upload-artifact@v4
+        with:
+          name: medislot-prepared-shared-layer
+          path: .build/lambda-layers/shared-python/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
 
 # ============================================================
 # DEPLOY NETWORK STACK
@@ -441,37 +446,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare shared Python Lambda Layer
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # This job runs on a fresh runner, so generate the layer again.
-          LAYER_ROOT="${GITHUB_WORKSPACE}/.build/lambda-layers/shared-python"
-          LAYER_PYTHON_DIR="${LAYER_ROOT}/python"
-
-          test -f src/shared/__init__.py
-          test -f src/shared/config.py
-          test -f src/shared/database.py
-          test -f src/shared/observability.py
-          test -f src/shared/layer-requirements.txt
-          test -f src/read_api/__init__.py
-          test -f src/read_api/service.py
-
-          rm -rf "${LAYER_ROOT}"
-          mkdir -p "${LAYER_PYTHON_DIR}"
-          cp -R src/shared "${LAYER_PYTHON_DIR}/shared"
-          # Powertools (logging, tracing, metrics) for every function, built for
-          # the Lambda runtime platform rather than the CI runner.
-          python -m pip install --quiet             --requirement src/shared/layer-requirements.txt             --target "${LAYER_PYTHON_DIR}"             --platform manylinux2014_x86_64 --implementation cp --python-version 3.12             --only-binary=:all: --upgrade
-          rm -rf "${LAYER_PYTHON_DIR}/shared/layer-requirements.txt"
-          mkdir -p "${LAYER_PYTHON_DIR}/read_api"
-          cp src/read_api/__init__.py src/read_api/service.py "${LAYER_PYTHON_DIR}/read_api/"
-
-          echo "Prepared shared layer package: ${LAYER_ROOT}"
-          find "${LAYER_PYTHON_DIR}/shared" -maxdepth 1 -type f -print
-          test -f "${LAYER_PYTHON_DIR}/shared/__init__.py"
-          test -f "${LAYER_PYTHON_DIR}/read_api/service.py"
+      - name: Download prepared shared Python layer
+        uses: actions/download-artifact@v4
+        with:
+          name: medislot-prepared-shared-layer
+          path: .build/lambda-layers/shared-python/
 
       - name: Configure Python
         uses: actions/setup-python@v5
@@ -488,23 +467,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          test -f src/patient/requirements.txt
-          test -f src/read_api/requirements.txt
-          test -f src/booking_worker/requirements.txt
-          grep -Fxq 'PyMySQL==1.1.1' src/patient/requirements.txt
-          grep -Fxq 'PyMySQL==1.1.1' src/read_api/requirements.txt
-          grep -Fxq 'PyMySQL==1.1.1' src/booking_worker/requirements.txt
+          test -d .build/lambda-layers/shared-python/python/pymysql
 
           sam build \
             --template-file "$APPLICATION_TEMPLATE" \
             --region "$AWS_REGION"
 
-          # Every function that imports shared.database needs PyMySQL in its own
-          # package; without it the Lambda fails at import and API Gateway returns 502.
-          for fn in MediSlotPatientFunction MediSlotReadApiFunction MediSlotBookingWorker                     MediSlotBookingDlqProcessor MediSlotDoctorFunction MediSlotAppointmentFunction                     MediSlotRescheduleFunction MediSlotReminderFunction                     MediSlotWaitlistPromoter MediSlotWaitlistSweeper MediSlotSlotMaterialiserFunction; do
-            test -d ".aws-sam/build/${fn}/pymysql" || { echo "::error::${fn} is missing PyMySQL"; exit 1; }
-          done
-          echo "All database Lambdas include PyMySQL."
+          test -d .aws-sam/build/SharedPythonLayer/python/pymysql || {
+            echo "::error::SharedPythonLayer is missing PyMySQL"
+            exit 1
+          }
+          echo "SharedPythonLayer provides PyMySQL to database Lambdas."
 
       - name: Upload built application artifact
         uses: actions/upload-artifact@v4
@@ -842,7 +815,7 @@ jobs:
           role-to-assume: ${{ secrets.AWS_DEPLOYMENT_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
       - name: Install test tools
-        run: python -m pip install pytest boto3 PyMySQL -r src/shared/layer-requirements.txt
+        run: python -m pip install pytest boto3 -r src/shared/layer-requirements.txt
       - name: Run mandatory integration tests
         env:
           ENVIRONMENT: ${{ github.event.inputs.environment || 'dev' }}

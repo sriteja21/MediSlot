@@ -3,7 +3,8 @@ from decimal import Decimal
 
 import pytest
 
-from shared.booking import calculate_refund, slot_sk_for
+from shared.refunds import calculate_refund
+from shared.slots import slot_sk_for
 
 POLICY = {
     "tiers": [

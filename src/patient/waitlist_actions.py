@@ -9,12 +9,14 @@ from typing import Any
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from read_api.service import (
+from shared.slots import (
     convert_booked_seat_to_hold,
     convert_held_seat_to_booked,
     get_slot_by_id,
+    get_slot_by_key,
     slot_availability_state,
 )
+from shared.appointments import create_confirmed_appointment, ensure_prepaid_payment
 from shared.database import database_transaction
 from shared.notifications import publish_appointment_notification
 from shared.observability import record
@@ -135,7 +137,10 @@ def accept_waitlist_offer(patient_id: str, offer_id: str) -> tuple[int, dict[str
     offer = next((item for item in offers if item.get("offer_id") == offer_id), None)
     if not offer:
         return 404, {"message": "Active waitlist offer not found."}
-    slot = get_slot_by_id(str(offer["slot_ref"]))
+    if offer.get("doctor_id") and offer.get("slot_sk"):
+        slot = get_slot_by_key(str(offer["doctor_id"]), str(offer["slot_sk"]))
+    else:
+        slot = get_slot_by_id(str(offer["slot_ref"]))
     if not slot:
         return 409, {"message": "The offered slot is no longer available."}
 
@@ -172,22 +177,20 @@ def accept_waitlist_offer(patient_id: str, offer_id: str) -> tuple[int, dict[str
                 consultation = cursor.fetchone()
                 if not consultation:
                     raise RuntimeError("Consultation type no longer exists.")
-                cursor.execute(
-                    """INSERT INTO appointments
-                       (appointment_id, patient_id, doctor_id, consultation_type_id,
-                        appointment_datetime, appointment_status)
-                       VALUES (%s, %s, %s, %s, %s, 'CONFIRMED')""",
-                    (appointment_id, patient_id, str(slot["doctor_id"]),
-                     str(offer["consultation_type_id"]), start.strftime("%Y-%m-%d %H:%M:%S")),
+                create_confirmed_appointment(
+                    cursor,
+                    appointment_id=appointment_id,
+                    patient_id=patient_id,
+                    doctor_id=str(slot["doctor_id"]),
+                    consultation_type_id=str(offer["consultation_type_id"]),
+                    appointment_datetime=start.strftime("%Y-%m-%d %H:%M:%S"),
                 )
-                if consultation["fee"] > 0:
-                    cursor.execute(
-                        """INSERT INTO payments
-                           (payment_id, appointment_id, amount, payment_status, payment_method)
-                           VALUES (%s, %s, %s, 'SUCCESS', 'PREPAID')""",
-                        (str(uuid.uuid5(uuid.NAMESPACE_URL, f"payment:{offer_id}")),
-                         appointment_id, consultation["fee"]),
-                    )
+                ensure_prepaid_payment(
+                    cursor,
+                    payment_id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"payment:{offer_id}")),
+                    appointment_id=appointment_id,
+                    fee=consultation["fee"],
+                )
     except Exception:
         logger.exception("Waitlist offer acceptance failed for %s.", offer_id)
         # Undo: the seat goes back to held and the offer is live again, so the

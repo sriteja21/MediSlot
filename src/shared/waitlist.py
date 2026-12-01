@@ -17,7 +17,7 @@ from typing import Any
 import boto3
 from boto3.dynamodb.conditions import Key
 
-from read_api.service import convert_booked_seat_to_hold, release_slot_seat
+from shared.slots import convert_booked_seat_to_hold, release_slot_seat
 from shared.database import execute_query
 from shared.notifications import publish_domain_event
 from shared.observability import record
@@ -74,6 +74,7 @@ def has_waiters(slot_id: str) -> bool:
         IndexName="lsi_queue",
         KeyConditionExpression=Key("slot_ref").eq(slot_id),
         Limit=1,
+        ConsistentRead=True,
     )
     return bool(page.get("Items"))
 
@@ -85,21 +86,31 @@ def hand_over_freed_seat(slot: dict[str, Any]) -> None:
     gap before the promoter issues the offer.
     """
     slot_id = str(slot["slot_id"])
-    if not has_waiters(slot_id):
-        release_slot_seat(slot)
-        return
-    convert_booked_seat_to_hold(slot)
-    record("SeatsHeld")
     try:
-        publish_domain_event(
-            "SlotSeatFreed", {"slot_id": slot_id, "seat_held": True}, source="medislot.waitlist",
-        )
+        if not has_waiters(slot_id):
+            release_slot_seat(slot)
+            return
+        convert_booked_seat_to_hold(slot)
+        record("SeatsHeld")
+        try:
+            publish_domain_event(
+                "SlotSeatFreed",
+                {
+                    "slot_id": slot_id,
+                    "doctor_id": str(slot["doctor_id"]),
+                    "slot_sk": str(slot.get("slot_sk") or ""),
+                    "seat_held": True,
+                },
+                source="medislot.waitlist",
+            )
+        except Exception:
+            # Never leave a held seat with no promoter event.
+            logger.exception("SlotSeatFreed publish failed; releasing hold on %s.", slot_id)
+            release_slot_seat(slot, held=True)
+            record("SeatHandoverEventFailures")
     except Exception:
-        # Never leave a held seat that no promoter will ever hand on. The seat
-        # is now simply public again, so this is not raised: a retry by the
-        # caller would otherwise free the same seat twice.
-        logger.exception("SlotSeatFreed publish failed; releasing hold on %s.", slot_id)
-        release_slot_seat(slot, held=True)
+        record("SeatHandoverFailures")
+        raise
 
 
 def patient_contact(patient_id: str) -> dict[str, Any] | None:

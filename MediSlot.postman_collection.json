@@ -29,6 +29,8 @@
     { "key": "consultationTypeId", "value": "" },
     { "key": "appointmentId", "value": "REPLACE_WITH_APPOINTMENT_ID" },
     { "key": "bookingRequestId", "value": "REPLACE_WITH_BOOKING_REQUEST_ID" },
+    { "key": "offerId", "value": "REPLACE_WITH_WAITLIST_OFFER_ID" },
+    { "key": "rescheduleName", "value": "REPLACE_WITH_RESCHEDULE_ID" },
     { "key": "slotFrom", "value": "" },
     { "key": "slotTo", "value": "" },
     { "key": "slotStart", "value": "" },
@@ -425,6 +427,20 @@
             },
             "url": "{{baseUrl}}/{{stage}}/doctors/me/appointments/{{appointmentId}}/cancel"
           }
+        },
+        {
+          "name": "Complete appointment (doctor)",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/{{stage}}/doctors/me/appointments/{{appointmentId}}/complete"
+          }
+        },
+        {
+          "name": "Mark appointment no-show (doctor)",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/{{stage}}/doctors/me/appointments/{{appointmentId}}/no-show"
+          }
         }
       ]
     },
@@ -560,6 +576,84 @@
         {
           "name": "Preview cancellation refund",
           "request": { "method": "GET", "url": "{{baseUrl}}/{{stage}}/patients/me/appointments/{{appointmentId}}/refund-preview" }
+        },
+        {
+          "name": "Join waitlist (slot must be full)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"slot_id\": \"{{slotId}}\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/{{stage}}/patients/me/waitlists"
+          }
+        },
+        {
+          "name": "List waitlists and offers",
+          "event": [{
+            "listen": "test",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "const data = pm.response.json();",
+                "const offer = (data.offers || [])[0];",
+                "if (offer) pm.collectionVariables.set('offerId', offer.offer_id);"
+              ]
+            }
+          }],
+          "request": { "method": "GET", "url": "{{baseUrl}}/{{stage}}/patients/me/waitlists" }
+        },
+        {
+          "name": "Leave waitlist",
+          "request": {
+            "method": "DELETE",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"slot_id\": \"{{slotId}}\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/{{stage}}/patients/me/waitlists"
+          }
+        },
+        {
+          "name": "Accept waitlist offer",
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/{{stage}}/patients/me/waitlist-offers/{{offerId}}/accept"
+          }
+        },
+        {
+          "name": "Start reschedule (choose a different future free slot)",
+          "event": [{
+            "listen": "test",
+            "script": {
+              "type": "text/javascript",
+              "exec": [
+                "const data = pm.response.json();",
+                "if (data.reschedule_id) pm.collectionVariables.set('rescheduleName', data.reschedule_id);"
+              ]
+            }
+          }],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"consultation_type_id\": \"{{consultationTypeId}}\",\n  \"appointment_datetime\": \"{{slotStart}}\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": "{{baseUrl}}/{{stage}}/patients/me/appointments/{{appointmentId}}/reschedule"
+          }
+        },
+        {
+          "name": "Get reschedule status",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/{{stage}}/patients/me/reschedules/{{rescheduleName}}"
+          }
         }
       ]
     }

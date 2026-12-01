@@ -20,7 +20,10 @@ def _load(name: str, relative: str):
 dispatcher = _load("dispatcher_handler", "notification_dispatcher/handler.py")
 reschedule = _load("reschedule_handler", "reschedule/handler.py")
 promoter = _load("promoter_handler", "waitlist_promoter/handler.py")
+appointment = _load("appointment_handler", "appointment/handler.py")
+reminder = _load("reminder_handler", "reminder/handler.py")
 patient_waitlist = _load("patient_waitlist_actions", "patient/waitlist_actions.py")
+import shared.slots as slots  # noqa: E402
 import shared.waitlist as waitlist  # noqa: E402
 
 
@@ -103,14 +106,62 @@ def test_reschedule_steps_receive_validate_context():
     assert seen["appointment_id"] == "a1" and seen["target_slot_id"] == "ct#1"
 
 
+def test_reschedule_names_are_unique_and_status_accepts_legacy_names():
+    appointment_id = "12345678-1234-1234-1234-123456789abc"
+    with mock.patch.object(appointment.uuid, "uuid4", return_value=mock.Mock(hex="deadbeef")):
+        name = appointment._new_reschedule_name(appointment_id, 1)
+    assert name == f"{appointment_id}-1-deadbeef"
+    assert appointment._valid_reschedule_name(name)
+    assert appointment._valid_reschedule_name(f"{appointment_id}-1")
+
+
+def test_slot_primary_key_read_is_strongly_consistent():
+    calls = {}
+    table = mock.Mock()
+    table.get_item.side_effect = lambda **kwargs: calls.update(kwargs) or {"Item": {"slot_sk": kwargs["Key"]["slot_sk"]}}
+    slot = slots.get_slot_by_key("doctor-1", "1700000000#ct-1", table=table)
+    assert slot == {"slot_sk": "1700000000#ct-1"}
+    assert calls == {
+        "Key": {"doctor_id": "doctor-1", "slot_sk": "1700000000#ct-1"},
+        "ConsistentRead": True,
+    }
+
+
+def test_no_show_query_uses_catalog_duration_plus_grace():
+    with mock.patch.object(reminder, "execute_query", return_value=[]) as query:
+        assert reminder._mark_no_shows() == (0, [])
+    sql = query.call_args.args[0]
+    assert "JOIN consultation_catalog catalog" in sql
+    assert "INTERVAL catalog.duration_minutes MINUTE" in sql
+    assert "INTERVAL %s MINUTE" in sql
+
+
+def test_reminder_handler_runs_all_phases_before_raising():
+    completed_phases = []
+
+    def send_reminders(event_type, column, window):
+        completed_phases.append(event_type)
+        if event_type == "REMINDER_24H":
+            return 0, ["poison-row"]
+        return 1, []
+
+    with mock.patch.object(reminder, "_send_reminders", side_effect=send_reminders), \
+         mock.patch.object(reminder, "_mark_no_shows", return_value=(1, [])) as mark_no_shows:
+        with pytest.raises(RuntimeError, match="1 failure"):
+            reminder.lambda_handler({}, None)
+
+    assert completed_phases == ["REMINDER_24H", "REMINDER_2H"]
+    mark_no_shows.assert_called_once_with()
+
+
 def test_fault_injection_only_when_enabled(monkeypatch):
     ctx = {"fail_at": "release_original", "original_consultation_type_id": "ct",
-           "original_datetime": "2026-12-01T10:00:00+00:00"}
+           "original_datetime": "2026-12-01T10:00:00+00:00", "doctor_id": "d1"}
     monkeypatch.setenv("ENABLE_FAULT_INJECTION", "true")
     with pytest.raises(reschedule.TransientSeatError):
         reschedule.release_original(ctx)
     monkeypatch.setenv("ENABLE_FAULT_INJECTION", "false")
-    with mock.patch.object(reschedule, "get_slot_by_id", return_value={"slot_id": "ct#1"}), \
+    with mock.patch.object(reschedule, "get_slot_by_key", return_value={"slot_id": "ct#1"}), \
          mock.patch.object(reschedule, "hand_over_freed_seat") as hand_over:
         assert reschedule.release_original(ctx) == {"original_released": True}
     hand_over.assert_called_once()
@@ -138,8 +189,8 @@ def test_hand_over_never_strands_a_hold_when_publish_fails():
          mock.patch.object(waitlist, "convert_booked_seat_to_hold"), \
          mock.patch.object(waitlist, "publish_domain_event", side_effect=RuntimeError("down")), \
          mock.patch.object(waitlist, "release_slot_seat") as release:
-        waitlist.hand_over_freed_seat({"slot_id": "ct#1"})  # must not raise
-    release.assert_called_once_with({"slot_id": "ct#1"}, held=True)
+        waitlist.hand_over_freed_seat({"slot_id": "ct#1", "doctor_id": "d1", "slot_sk": "1#ct"})
+    release.assert_called_once_with({"slot_id": "ct#1", "doctor_id": "d1", "slot_sk": "1#ct"}, held=True)
 
 
 def test_patient_cannot_wait_for_a_slot_they_booked():
@@ -188,21 +239,24 @@ def test_revert_is_safe_to_retry_and_counts_once():
 
 
 def test_release_target_phase_metrics():
-    with mock.patch.object(reschedule, "get_slot_by_id", return_value={"slot_id": "ct#1"}), \
+    slot = {"slot_id": "ct#1", "doctor_id": "d1", "slot_sk": "1#ct"}
+    ctx = {"target_slot_id": "ct#1", "target_doctor_id": "d1", "target_slot_sk": "1#ct"}
+    with mock.patch.object(reschedule, "get_slot_by_key", return_value=slot), \
          mock.patch.object(reschedule, "release_slot_seat"), \
          mock.patch.object(reschedule, "record") as metric:
-        reschedule.release_target({"target_slot_id": "ct#1", "phase": "after_revert"})
-        reschedule.release_target({"target_slot_id": "ct#1", "phase": "after_move_failure"})
-        reschedule.release_target({"target_slot_id": "ct#1", "phase": None})
+        reschedule.release_target({**ctx, "phase": "after_revert"})
+        reschedule.release_target({**ctx, "phase": "after_move_failure"})
+        reschedule.release_target({**ctx, "phase": None})
     assert [call.args[0] for call in metric.call_args_list] == ["ReschedulesCompensated", "CompensationPathEntries"]
 
 
 def test_seat_handed_to_waitlist_counts_as_held():
+    slot = {"slot_id": "ct#1", "doctor_id": "d1", "slot_sk": "1#ct"}
     with mock.patch.object(waitlist, "has_waiters", return_value=True), \
          mock.patch.object(waitlist, "convert_booked_seat_to_hold"), \
          mock.patch.object(waitlist, "publish_domain_event"), \
          mock.patch.object(waitlist, "record") as metric:
-        waitlist.hand_over_freed_seat({"slot_id": "ct#1"})
+        waitlist.hand_over_freed_seat(slot)
     metric.assert_called_once_with("SeatsHeld")
 
 

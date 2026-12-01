@@ -1,2 +1,3 @@
 # Installed into the shared Lambda layer by the CI layer build.
 aws-lambda-powertools[tracer]==3.41.0
+PyMySQL==1.1.1

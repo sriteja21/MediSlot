@@ -10,21 +10,12 @@ from zoneinfo import ZoneInfoNotFoundError
 from shared.database import execute_query
 from shared.photos import photo_url
 from shared.observability import instrument
-
-if __package__:
-    from .service import (
-        local_day_utc_bounds,
-        query_doctor_slots,
-        slot_availability_state,
-        slot_response,
-    )
-else:
-    from service import (
-        local_day_utc_bounds,
-        query_doctor_slots,
-        slot_availability_state,
-        slot_response,
-    )
+from shared.slots import (
+    local_day_utc_bounds,
+    query_doctor_slots,
+    slot_availability_state,
+    slot_response,
+)
 
 
 logger = logging.getLogger(__name__)

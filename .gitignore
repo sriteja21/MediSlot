@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .aws-sam/
+.venv/
 .build/
 .pytest_cache/
 *.xml

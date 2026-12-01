@@ -8,20 +8,16 @@ Slots are written idempotently into DynamoDB with a conditional slot-key write.
 
 import logging
 import os
-import sys
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
-
-# Ensure src root is in sys.path so shared imports work
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import boto3
 from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import ClientError
 
 from shared.database import execute_query
-from read_api.service import query_doctor_slots, slot_sort_key, to_utc_datetime
+from shared.slots import query_doctor_slots, slot_sort_key, to_utc_datetime
 from shared.observability import instrument, record
 
 # ============================================================

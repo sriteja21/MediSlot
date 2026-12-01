@@ -13,11 +13,11 @@ from typing import Any
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
-from shared.booking import calculate_refund, load_refund_policy, slot_sk_for
+from shared.refunds import calculate_refund, load_refund_policy
 from shared.database import execute_query, execute_write
 from shared.photos import photo_url
 from waitlist_actions import accept_waitlist_offer, join_waitlist, list_waitlists, remove_waitlist
-from read_api.service import get_slot_by_id, slot_availability_state, slot_id_for_datetime
+from shared.slots import get_slot_by_id, slot_availability_state, slot_id_for_datetime, slot_sk_for
 from shared.observability import current_correlation_id, instrument
 
 
@@ -626,6 +626,24 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
             JOIN consultation_catalog catalog ON catalog.consultation_type_id = ct.catalog_type_id
             JOIN doctors d ON d.doctor_id = a.doctor_id
             JOIN hospitals h ON h.hospital_id = d.hospital_id
+            LEFT JOIN (
+                SELECT appointment_id, amount, payment_status, payment_method
+                FROM (
+                    SELECT p.appointment_id, p.amount, p.payment_status, p.payment_method,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY p.appointment_id
+                               ORDER BY p.created_at DESC, p.payment_id DESC
+                           ) AS row_num
+                    FROM payments p
+                ) ranked_payments
+                WHERE row_num = 1
+            ) latest_payment ON latest_payment.appointment_id = a.appointment_id
+            LEFT JOIN (
+                SELECT p.appointment_id, SUM(r.refund_amount) AS refund_amount
+                FROM payments p
+                JOIN refunds r ON r.payment_id = p.payment_id
+                GROUP BY p.appointment_id
+            ) refund_totals ON refund_totals.appointment_id = a.appointment_id
             WHERE a.patient_id = %s
             ORDER BY
                 CASE

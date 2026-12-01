@@ -127,5 +127,3 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def slot_sk_for(consultation_type_id: str, start: datetime) -> str:
-    return f"{int(_as_utc(start).timestamp())}#{consultation_type_id}"

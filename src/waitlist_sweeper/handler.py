@@ -10,7 +10,7 @@ from typing import Any
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from shared.metrics import emit_metric
+from shared.observability import record as emit_metric
 from shared.waitlist import publish_waitlist_email, query_all_items, waitlist_offer_table
 from shared.observability import instrument
 
@@ -42,7 +42,11 @@ def expire_waitlist_offers() -> int:
             str(offer["patient_id"]), str(offer["slot_ref"]),
             str(offer["consultation_type_id"]), str(offer["slot_start"]),
             "Your waitlist offer expired before it was accepted.",
-            extra_detail={"seat_held": True},
+            extra_detail={
+                "seat_held": True,
+                "doctor_id": str(offer.get("doctor_id") or ""),
+                "slot_sk": str(offer.get("slot_sk") or ""),
+            },
         )
         processed += 1
     return processed

@@ -1,4 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::LanguageExtensions
 Description: >
   MediSlot monitoring stack. Owns the medislot-operations dashboard, every
   CloudWatch alarm and the SNS alarm topic (observability design doc section 10).
@@ -2303,333 +2304,49 @@ Resources:
       Threshold: 70
       ComparisonOperator: GreaterThanThreshold
 
-  AuthLambdaErrorAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "MediSlot-AuthLambdaErrorRate-${Environment}"
-      AlarmDescription: "Auth Lambda error rate is above the threshold."
-      ActionsEnabled: true
-      AlarmActions: [!Ref AlarmTopic]
-      OKActions: [!Ref AlarmTopic]
-      TreatMissingData: notBreaching
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
-      Threshold: !Ref LambdaErrorRatePercent
-      ComparisonOperator: GreaterThanThreshold
-      Metrics:
-        - Id: result
-          Label: "Auth error %"
-          Expression: "IF(invocations > 0, 100 * errors / invocations, 0)"
-          ReturnData: true
-        - Id: invocations
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Invocations
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-AuthFunction-${Environment}"
-        - Id: errors
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Errors
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-AuthFunction-${Environment}"
-
-  AuthorizerLambdaErrorAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "MediSlot-AuthorizerLambdaErrorRate-${Environment}"
-      AlarmDescription: "Authorizer Lambda error rate is above the threshold."
-      ActionsEnabled: true
-      AlarmActions: [!Ref AlarmTopic]
-      OKActions: [!Ref AlarmTopic]
-      TreatMissingData: notBreaching
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
-      Threshold: !Ref LambdaErrorRatePercent
-      ComparisonOperator: GreaterThanThreshold
-      Metrics:
-        - Id: result
-          Label: "Authorizer error %"
-          Expression: "IF(invocations > 0, 100 * errors / invocations, 0)"
-          ReturnData: true
-        - Id: invocations
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Invocations
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-AuthorizerFunction-${Environment}"
-        - Id: errors
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Errors
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-AuthorizerFunction-${Environment}"
-
-  PatientLambdaErrorAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "MediSlot-PatientLambdaErrorRate-${Environment}"
-      AlarmDescription: "Patient Lambda error rate is above the threshold."
-      ActionsEnabled: true
-      AlarmActions: [!Ref AlarmTopic]
-      OKActions: [!Ref AlarmTopic]
-      TreatMissingData: notBreaching
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
-      Threshold: !Ref LambdaErrorRatePercent
-      ComparisonOperator: GreaterThanThreshold
-      Metrics:
-        - Id: result
-          Label: "Patient error %"
-          Expression: "IF(invocations > 0, 100 * errors / invocations, 0)"
-          ReturnData: true
-        - Id: invocations
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Invocations
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-PatientFunction-${Environment}"
-        - Id: errors
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Errors
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-PatientFunction-${Environment}"
-
-  DoctorLambdaErrorAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "MediSlot-DoctorLambdaErrorRate-${Environment}"
-      AlarmDescription: "Doctor Lambda error rate is above the threshold."
-      ActionsEnabled: true
-      AlarmActions: [!Ref AlarmTopic]
-      OKActions: [!Ref AlarmTopic]
-      TreatMissingData: notBreaching
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
-      Threshold: !Ref LambdaErrorRatePercent
-      ComparisonOperator: GreaterThanThreshold
-      Metrics:
-        - Id: result
-          Label: "Doctor error %"
-          Expression: "IF(invocations > 0, 100 * errors / invocations, 0)"
-          ReturnData: true
-        - Id: invocations
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Invocations
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-DoctorFunction-${Environment}"
-        - Id: errors
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Errors
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-DoctorFunction-${Environment}"
-
-  AppointmentLambdaErrorAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "MediSlot-AppointmentLambdaErrorRate-${Environment}"
-      AlarmDescription: "Appointment Lambda error rate is above the threshold."
-      ActionsEnabled: true
-      AlarmActions: [!Ref AlarmTopic]
-      OKActions: [!Ref AlarmTopic]
-      TreatMissingData: notBreaching
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
-      Threshold: !Ref LambdaErrorRatePercent
-      ComparisonOperator: GreaterThanThreshold
-      Metrics:
-        - Id: result
-          Label: "Appointment error %"
-          Expression: "IF(invocations > 0, 100 * errors / invocations, 0)"
-          ReturnData: true
-        - Id: invocations
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Invocations
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-Appointment-${Environment}"
-        - Id: errors
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Errors
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-Appointment-${Environment}"
-
-  BookingWorkerLambdaErrorAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "MediSlot-BookingWorkerLambdaErrorRate-${Environment}"
-      AlarmDescription: "BookingWorker Lambda error rate is above the threshold."
-      ActionsEnabled: true
-      AlarmActions: [!Ref AlarmTopic]
-      OKActions: [!Ref AlarmTopic]
-      TreatMissingData: notBreaching
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
-      Threshold: !Ref LambdaErrorRatePercent
-      ComparisonOperator: GreaterThanThreshold
-      Metrics:
-        - Id: result
-          Label: "BookingWorker error %"
-          Expression: "IF(invocations > 0, 100 * errors / invocations, 0)"
-          ReturnData: true
-        - Id: invocations
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Invocations
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-BookingWorker-${Environment}"
-        - Id: errors
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Errors
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-BookingWorker-${Environment}"
-
-  RescheduleLambdaErrorAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "MediSlot-RescheduleLambdaErrorRate-${Environment}"
-      AlarmDescription: "Reschedule Lambda error rate is above the threshold."
-      ActionsEnabled: true
-      AlarmActions: [!Ref AlarmTopic]
-      OKActions: [!Ref AlarmTopic]
-      TreatMissingData: notBreaching
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
-      Threshold: !Ref LambdaErrorRatePercent
-      ComparisonOperator: GreaterThanThreshold
-      Metrics:
-        - Id: result
-          Label: "Reschedule error %"
-          Expression: "IF(invocations > 0, 100 * errors / invocations, 0)"
-          ReturnData: true
-        - Id: invocations
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Invocations
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-Reschedule-${Environment}"
-        - Id: errors
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Errors
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-Reschedule-${Environment}"
-
-  NotificationLambdaErrorAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub "MediSlot-NotificationLambdaErrorRate-${Environment}"
-      AlarmDescription: "Notification Lambda error rate is above the threshold."
-      ActionsEnabled: true
-      AlarmActions: [!Ref AlarmTopic]
-      OKActions: [!Ref AlarmTopic]
-      TreatMissingData: notBreaching
-      EvaluationPeriods: 3
-      DatapointsToAlarm: 2
-      Threshold: !Ref LambdaErrorRatePercent
-      ComparisonOperator: GreaterThanThreshold
-      Metrics:
-        - Id: result
-          Label: "Notification error %"
-          Expression: "IF(invocations > 0, 100 * errors / invocations, 0)"
-          ReturnData: true
-        - Id: invocations
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Invocations
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-NotificationDispatcher-${Environment}"
-        - Id: errors
-          ReturnData: false
-          MetricStat:
-            Stat: Sum
-            Period: 300
-            Metric:
-              Namespace: AWS/Lambda
-              MetricName: Errors
-              Dimensions:
-                - Name: FunctionName
-                  Value: !Sub "MediSlot-NotificationDispatcher-${Environment}"
+  'Fn::ForEach::CriticalLambdaErrorAlarms':
+    - FunctionSuffix
+    - [AuthFunction, AuthorizerFunction, PatientFunction, DoctorFunction, Appointment, BookingWorker, Reschedule, NotificationDispatcher]
+    - 'MediSlot${FunctionSuffix}ErrorAlarm':
+        Type: AWS::CloudWatch::Alarm
+        Properties:
+          AlarmName: !Sub "MediSlot-${FunctionSuffix}-LambdaErrorRate-${Environment}"
+          AlarmDescription: !Sub "${FunctionSuffix} Lambda error rate is above the threshold."
+          ActionsEnabled: true
+          AlarmActions: [!Ref AlarmTopic]
+          OKActions: [!Ref AlarmTopic]
+          TreatMissingData: notBreaching
+          EvaluationPeriods: 3
+          DatapointsToAlarm: 2
+          Threshold: !Ref LambdaErrorRatePercent
+          ComparisonOperator: GreaterThanThreshold
+          Metrics:
+            - Id: result
+              Label: !Sub "${FunctionSuffix} error %"
+              Expression: "IF(invocations > 0, 100 * errors / invocations, 0)"
+              ReturnData: true
+            - Id: invocations
+              ReturnData: false
+              MetricStat:
+                Stat: Sum
+                Period: 300
+                Metric:
+                  Namespace: AWS/Lambda
+                  MetricName: Invocations
+                  Dimensions:
+                    - Name: FunctionName
+                      Value: !Sub "MediSlot-${FunctionSuffix}-${Environment}"
+            - Id: errors
+              ReturnData: false
+              MetricStat:
+                Stat: Sum
+                Period: 300
+                Metric:
+                  Namespace: AWS/Lambda
+                  MetricName: Errors
+                  Dimensions:
+                    - Name: FunctionName
+                      Value: !Sub "MediSlot-${FunctionSuffix}-${Environment}"
 
   LambdaThrottleAlarm:
     Type: AWS::CloudWatch::Alarm
@@ -2822,6 +2539,114 @@ Resources:
       EvaluationPeriods: 1
       DatapointsToAlarm: 1
       Threshold: !Ref StepFunctionsFailedThreshold
+      ComparisonOperator: GreaterThanThreshold
+
+  'Fn::ForEach::LambdaInvocationErrorAlarms':
+    - FunctionSuffix
+    - [BookingDlqProcessor, WaitlistPromoter, WaitlistSweeper, Reminder, SlotMaterialiser]
+    - '${FunctionSuffix}LambdaErrorAlarm':
+        Type: AWS::CloudWatch::Alarm
+        Properties:
+          AlarmName: !Sub "MediSlot-${FunctionSuffix}Errors-${Environment}"
+          AlarmDescription: !Sub "The ${FunctionSuffix} Lambda is failing invocations."
+          ActionsEnabled: true
+          AlarmActions: [!Ref AlarmTopic]
+          OKActions: [!Ref AlarmTopic]
+          TreatMissingData: notBreaching
+          Namespace: AWS/Lambda
+          MetricName: Errors
+          Dimensions:
+            - Name: FunctionName
+              Value: !Sub "MediSlot-${FunctionSuffix}-${Environment}"
+          Statistic: Sum
+          Period: 300
+          EvaluationPeriods: 1
+          DatapointsToAlarm: 1
+          Threshold: 0
+          ComparisonOperator: GreaterThanThreshold
+
+  BookingDlqRecordFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "MediSlot-BookingDlqRecordFailures-${Environment}"
+      AlarmDescription: "The booking DLQ processor reported one or more failed records."
+      ActionsEnabled: true
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+      TreatMissingData: notBreaching
+      Namespace: medislot
+      MetricName: BookingDlqProcessingFailures
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+
+  WaitlistPromotionRecordFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "MediSlot-WaitlistPromotionFailures-${Environment}"
+      AlarmDescription: "The waitlist promoter reported one or more failed records."
+      ActionsEnabled: true
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+      TreatMissingData: notBreaching
+      Namespace: medislot
+      MetricName: WaitlistPromotionFailures
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+
+  SeatHandoverFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "MediSlot-SeatHandoverFailures-${Environment}"
+      AlarmDescription: "A cancelled or rescheduled appointment could not hand its seat to the public or waitlist."
+      ActionsEnabled: true
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+      TreatMissingData: notBreaching
+      Namespace: medislot
+      MetricName: SeatHandoverFailures
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+
+  SeatHandoverEventFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "MediSlot-SeatHandoverEventFailures-${Environment}"
+      AlarmDescription: "A held seat event failed, so the hold was returned to public availability."
+      ActionsEnabled: true
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+      TreatMissingData: notBreaching
+      Namespace: medislot
+      MetricName: SeatHandoverEventFailures
+      Dimensions:
+        - Name: Environment
+          Value: !Ref Environment
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      DatapointsToAlarm: 1
+      Threshold: 0
       ComparisonOperator: GreaterThanThreshold
 
 Outputs:

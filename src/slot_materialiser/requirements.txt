@@ -1,2 +1,1 @@
-pymysql==1.1.0
-boto3==1.34.0
+# PyMySQL is supplied by the shared Lambda layer; boto3 is in the Lambda runtime.

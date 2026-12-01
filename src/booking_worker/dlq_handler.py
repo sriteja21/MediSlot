@@ -5,14 +5,14 @@ from handler import (
     _appointment_ids,
     _get_request,
     _mark_confirmed,
-    _mark_declined_without_reservation,
+    _mark_declined,
     _release_reserved_slot_and_decline,
     _request_from_message,
     _utc_datetime,
 )
-from shared.booking import slot_sk_for
+from shared.slots import slot_sk_for
 from shared.database import execute_query
-from shared.observability import instrument
+from shared.observability import instrument, record as record_metric
 
 logger = logging.getLogger()
 FAILURE_MESSAGE = "We could not complete your booking. Please try again."
@@ -50,8 +50,9 @@ def lambda_handler(event, context):
             elif request.get("slot_reserved"):
                 _release_reserved_slot_and_decline(request, FAILURE_MESSAGE)
             else:
-                _mark_declined_without_reservation(request, FAILURE_MESSAGE)
+                _mark_declined(request, FAILURE_MESSAGE, slot_reserved=False)
         except Exception:
             logger.exception("DLQ processor failed for a record.")
+            record_metric("BookingDlqProcessingFailures")
             failures.append({"itemIdentifier": record.get("messageId", "")})
     return {"batchItemFailures": failures}

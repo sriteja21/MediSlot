@@ -13,7 +13,8 @@ import boto3
 from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 
-from shared.booking import slot_sk_for
+from shared.appointments import create_confirmed_appointment, ensure_prepaid_payment
+from shared.slots import slot_sk_for
 from shared.database import database_transaction
 from shared.notifications import publish_appointment_notification
 from shared.observability import instrument, record as record_metric
@@ -172,20 +173,6 @@ def _reserve_slot_once(request: dict[str, Any], slot: dict[str, Any]) -> None:
             }
         },
     ]
-    logger.info(
-        "Submitting booking reservation transaction: slots_table=%s "
-        "slots_key_types=%s idempotency_table=%s idempotency_key_types=%s",
-        table_names["slots"],
-        {
-            key: next(iter(value))
-            for key, value in transaction[0]["Update"]["Key"].items()
-        },
-        table_names["idempotency"],
-        {
-            key: next(iter(value))
-            for key, value in transaction[1]["Update"]["Key"].items()
-        },
-    )
     _dynamodb_client.transact_write_items(TransactItems=transaction)
 
 
@@ -261,40 +248,31 @@ def _reserve_slot(request: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _mark_declined_without_reservation(
+def _mark_declined(
     request: dict[str, Any],
     message: str,
+    *,
+    slot_reserved: bool,
 ) -> None:
+    """Decline a request whose reservation does not need an atomic release."""
     if not _idempotency_table:
         raise RuntimeError("Idempotency table is not configured.")
-    _idempotency_table.update_item(
-        Key={"user_id": str(request["user_id"]), "scope_key": str(request["scope_key"])},
-        UpdateExpression=(
-            "SET #status = :declined, result_message = :message, "
-            "updated_at = :now, slot_reserved = :false"
-        ),
-        ConditionExpression=(
-            "(#status = :pending OR #status = :processing) AND "
-            "(attribute_not_exists(slot_reserved) OR slot_reserved = :false)"
-        ),
-        ExpressionAttributeNames={"#status": "status"},
-        ExpressionAttributeValues={
-            ":declined": "DECLINED",
-            ":pending": "PENDING",
-            ":processing": "PROCESSING",
-            ":message": message,
-            ":now": int(time.time()),
-            ":false": False,
-        },
+    reservation_condition = (
+        "slot_reserved = :true"
+        if slot_reserved
+        else "(attribute_not_exists(slot_reserved) OR slot_reserved = :false)"
     )
+    expression_values = {
+        ":declined": "DECLINED",
+        ":pending": "PENDING",
+        ":processing": "PROCESSING",
+        ":message": message,
+        ":now": int(time.time()),
+        ":false": False,
+    }
+    if slot_reserved:
+        expression_values[":true"] = True
 
-
-def _mark_declined_after_slot_expiry(
-    request: dict[str, Any],
-    message: str,
-) -> None:
-    if not _idempotency_table:
-        raise RuntimeError("Idempotency table is not configured.")
     _idempotency_table.update_item(
         Key={"user_id": str(request["user_id"]), "scope_key": str(request["scope_key"])},
         UpdateExpression=(
@@ -302,18 +280,10 @@ def _mark_declined_after_slot_expiry(
             "slot_reserved = :false, updated_at = :now"
         ),
         ConditionExpression=(
-            "(#status = :pending OR #status = :processing) AND slot_reserved = :true"
+            "(#status = :pending OR #status = :processing) AND " + reservation_condition
         ),
         ExpressionAttributeNames={"#status": "status"},
-        ExpressionAttributeValues={
-            ":declined": "DECLINED",
-            ":pending": "PENDING",
-            ":processing": "PROCESSING",
-            ":message": message,
-            ":false": False,
-            ":true": True,
-            ":now": int(time.time()),
-        },
+        ExpressionAttributeValues=expression_values,
     )
 
 
@@ -470,30 +440,20 @@ def _create_or_recover_appointment(
                         "The consultation type is no longer bookable."
                     )
 
-                cursor.execute(
-                    """
-                    INSERT INTO appointments (
-                        appointment_id, patient_id, doctor_id, consultation_type_id,
-                        appointment_datetime, appointment_status
-                    ) VALUES (%s, %s, %s, %s, %s, 'CONFIRMED')
-                    """,
-                    (
-                        appointment_id,
-                        request["patient_id"],
-                        request["doctor_id"],
-                        request["consultation_type_id"],
-                        _mysql_datetime(request["appointment_datetime"]),
-                    ),
+                create_confirmed_appointment(
+                    cursor,
+                    appointment_id=appointment_id,
+                    patient_id=str(request["patient_id"]),
+                    doctor_id=str(request["doctor_id"]),
+                    consultation_type_id=str(request["consultation_type_id"]),
+                    appointment_datetime=_mysql_datetime(request["appointment_datetime"]),
                 )
-                if consultation["fee"] > 0:
-                    cursor.execute(
-                        """
-                        INSERT INTO payments (
-                            payment_id, appointment_id, amount, payment_status, payment_method
-                        ) VALUES (%s, %s, %s, 'SUCCESS', 'PREPAID')
-                        """,
-                        (payment_id, appointment_id, consultation["fee"]),
-                    )
+                ensure_prepaid_payment(
+                    cursor,
+                    payment_id=payment_id,
+                    appointment_id=appointment_id,
+                    fee=consultation["fee"],
+                )
             else:
                 cursor.execute(
                     """
@@ -507,16 +467,12 @@ def _create_or_recover_appointment(
                 consultation = cursor.fetchone()
                 if not consultation:
                     raise RuntimeError("Booking consultation type no longer exists.")
-                if consultation["fee"] > 0:
-                    cursor.execute(
-                        """
-                        INSERT INTO payments (
-                            payment_id, appointment_id, amount, payment_status, payment_method
-                        ) VALUES (%s, %s, %s, 'SUCCESS', 'PREPAID')
-                        ON DUPLICATE KEY UPDATE payment_id = payment_id
-                        """,
-                        (payment_id, appointment_id, consultation["fee"]),
-                    )
+                ensure_prepaid_payment(
+                    cursor,
+                    payment_id=payment_id,
+                    appointment_id=appointment_id,
+                    fee=consultation["fee"],
+                )
 
             notification = {
                 "created": not existing,
@@ -619,9 +575,9 @@ def _process_booking(user_id: str, scope_key: str) -> dict[str, Any]:
             if _get_slot(str(request["doctor_id"]), str(request["slot_sk"])):
                 _release_reserved_slot_and_decline(request, str(exc))
             else:
-                _mark_declined_after_slot_expiry(request, str(exc))
+                _mark_declined(request, str(exc), slot_reserved=True)
         else:
-            _mark_declined_without_reservation(request, str(exc))
+            _mark_declined(request, str(exc), slot_reserved=False)
         return {"status": "DECLINED", "notification": None}
 
     _mark_confirmed(request, appointment_id, owns_slot)

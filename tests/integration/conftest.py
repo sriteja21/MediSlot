@@ -57,7 +57,7 @@ class Api:
 
 
 def new_patient() -> Api:
-    """Register a fresh patient (unverified email is fine: SES marks it UNDELIVERABLE)."""
+    """Register a patient; SNS sends a subscription confirmation email."""
     email = f"it-{uuid.uuid4().hex[:12]}@example.com"
     password = f"It-{uuid.uuid4().hex}!9a"
     status, body = Api().call("POST", "/auth/patients/register", {

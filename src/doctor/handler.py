@@ -20,7 +20,6 @@ import json
 import logging
 import os
 import re
-import sys
 import uuid
 from datetime import date, datetime, time as time_type, timedelta, timezone
 from decimal import Decimal
@@ -31,12 +30,9 @@ import boto3
 import pymysql
 from botocore.config import Config
 
-# Ensure shared modules can be imported
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
 from shared.database import database_transaction, execute_query, execute_write
 from shared.photos import photo_url
-from read_api.service import local_day_utc_bounds, query_doctor_slots
+from shared.slots import local_day_utc_bounds, query_doctor_slots
 from shared.observability import instrument
 
 # ============================================================
@@ -90,7 +86,6 @@ ROUTE_METHODS = {
 # AWS resource singletons
 _s3_client = None
 _lambda_client = None
-_doctor_columns_cache = None
 
 
 def get_s3_client():
@@ -255,36 +250,6 @@ def get_request_body(event: dict[str, Any] | None) -> dict[str, Any]:
         raise ValueError("Request body must be a JSON object.")
 
     return parsed
-
-
-def get_doctor_table_columns() -> set[str]:
-    """
-    Inspect the columns present in the 'doctors' table in RDS.
-    Cached for the lifetime of the Lambda execution environment.
-    """
-    global _doctor_columns_cache
-    if _doctor_columns_cache is not None:
-        return _doctor_columns_cache
-
-    try:
-        rows = execute_query(
-            """
-            SELECT COLUMN_NAME
-            FROM information_schema.COLUMNS
-            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'doctors'
-            """
-        )
-        _doctor_columns_cache = {row["COLUMN_NAME"].lower() for row in rows}
-    except Exception as exc:
-        logger.warning("Could not query information_schema for doctors columns: %s", exc)
-        _doctor_columns_cache = {
-            "doctor_id", "user_id", "first_name", "last_name", "license_number",
-            "hospital_id", "experience_years", "qualification", "timezone",
-            "profile_image_key", "phone_number", "languages", "is_verified",
-            "created_at", "updated_at",
-        }
-
-    return _doctor_columns_cache
 
 
 def get_doctor_specialisations(
@@ -1463,10 +1428,7 @@ def get_dashboard(doctor_id: str) -> dict[str, Any]:
             a.appointment_datetime AS slot_start_utc,
             a.appointment_status AS status,
             COALESCE(
-                (SELECT pay.amount FROM payments pay
-                 WHERE pay.appointment_id = a.appointment_id
-                   AND pay.payment_status = 'SUCCESS'
-                 ORDER BY pay.created_at DESC LIMIT 1),
+                                latest_payment.amount,
                 ct.fee
             ) AS fee_amount,
             catalog.name AS consultation_type_name
@@ -1474,6 +1436,18 @@ def get_dashboard(doctor_id: str) -> dict[str, Any]:
         LEFT JOIN patients p ON p.patient_id = a.patient_id
         JOIN consultation_types ct ON ct.consultation_type_id = a.consultation_type_id
         JOIN consultation_catalog catalog ON catalog.consultation_type_id = ct.catalog_type_id
+        LEFT JOIN (
+            SELECT appointment_id, amount
+            FROM (
+                SELECT p.appointment_id, p.amount, p.payment_status,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY p.appointment_id
+                           ORDER BY p.created_at DESC, p.payment_id DESC
+                       ) AS row_num
+                FROM payments p
+            ) ranked_payments
+            WHERE row_num = 1 AND payment_status = 'SUCCESS'
+        ) latest_payment ON latest_payment.appointment_id = a.appointment_id
         WHERE a.doctor_id = %s
         ORDER BY a.created_at DESC
         LIMIT 8
@@ -1485,15 +1459,11 @@ def get_dashboard(doctor_id: str) -> dict[str, Any]:
 
     dashboard_data = {
         "profile_summary": profile,
-        "profile": profile,
         "doctor_name": profile["full_name"],
         "today_appointments": today_appointments_count,
         "active_consultation_types": active_consultation_types,
         "recent_appointments": recent_appointments,
-        "upcoming_appointments_count": upcoming_appointments_count,
         "upcoming_appointments": upcoming_appointments_count,
-        "today_slots_count": today_slots_count,
-        "today_slots": today_slots_count,
         "total_patients_served": total_patients_served,
     }
     return format_response(200, dashboard_data)

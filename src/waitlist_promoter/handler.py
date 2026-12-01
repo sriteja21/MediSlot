@@ -15,9 +15,9 @@ from typing import Any
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
-from read_api.service import get_slot_by_id, get_slots_table, release_slot_seat, slot_table_key
+from shared.slots import get_slot_by_id, get_slot_by_key, release_slot_seat
 from shared.config import get_ssm_parameter
-from shared.metrics import emit_metric
+from shared.observability import instrument, record as emit_metric
 from shared.waitlist import (
     patient_contact,
     patient_holds_slot,
@@ -26,7 +26,6 @@ from shared.waitlist import (
     waitlist_offer_table,
     waitlist_table,
 )
-from shared.observability import instrument, record as record_metric
 
 logger = logging.getLogger(__name__)
 
@@ -39,25 +38,6 @@ def waitlist_hold_seconds() -> int:
     if value <= 0:
         raise RuntimeError("Waitlist hold duration must be greater than zero.")
     return value
-
-
-def hold_slot_seat(slot: dict[str, Any]) -> bool:
-    table = get_slots_table()
-    try:
-        table.update_item(
-            Key=slot_table_key(slot),
-            UpdateExpression="SET held_count = if_not_exists(held_count, :zero) + :one",
-            ConditionExpression=(
-                "is_active = :active AND #capacity > (booked_count + if_not_exists(held_count, :zero))"
-            ),
-            ExpressionAttributeNames={"#capacity": "capacity"},
-            ExpressionAttributeValues={":one": 1, ":zero": 0, ":active": True},
-        )
-        return True
-    except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
-            return False
-        raise
 
 
 def _live_offer_count(slot_id: str) -> int:
@@ -76,13 +56,10 @@ def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -
     twice, so a duplicate SlotSeatFreed event does nothing.
     """
     slot_id = str(slot["slot_id"])
-    if seat_already_held:
-        if int(slot.get("held_count") or 0) <= _live_offer_count(slot_id):
-            return None
-    elif not hold_slot_seat(slot):
+    if not seat_already_held:
+        raise ValueError("Waitlist promoter requires an already-held seat.")
+    if int(slot.get("held_count") or 0) <= _live_offer_count(slot_id):
         return None
-    else:
-        record_metric("SeatsHeld")
 
     queue = query_all_items(
         waitlist_table(),
@@ -103,6 +80,8 @@ def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -
         offer = {
             "slot_ref": slot_id,
             "patient_id": patient_id,
+            "doctor_id": str(slot["doctor_id"]),
+            "slot_sk": str(slot["slot_sk"]),
             "offer_id": str(uuid.uuid4()),
             "slot_start": str(slot["start_time"]),
             "consultation_type_id": str(slot["consultation_type_id"]),
@@ -149,7 +128,13 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, list[dict[s
         try:
             envelope = json.loads(record.get("body") or "{}")
             detail = envelope.get("detail") or {}
-            slot = get_slot_by_id(str(detail["slot_id"]))
+            doctor_id = detail.get("doctor_id")
+            slot_sk = detail.get("slot_sk")
+            if doctor_id and slot_sk:
+                slot = get_slot_by_key(str(doctor_id), str(slot_sk))
+            else:
+                # Compatibility for events queued before primary keys were included.
+                slot = get_slot_by_id(str(detail["slot_id"]))
             if slot:
                 offer = promote_waitlist(slot, seat_already_held=bool(detail.get("seat_held")))
                 if offer:
@@ -157,5 +142,6 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, list[dict[s
                     logger.info("Created waitlist offer %s.", offer["offer_id"])
         except Exception:
             logger.exception("Waitlist promotion failed.")
+            record_metric("WaitlistPromotionFailures")
             failures.append({"itemIdentifier": record.get("messageId", "")})
     return {"batchItemFailures": failures}

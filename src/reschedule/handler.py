@@ -11,17 +11,15 @@ from typing import Any
 
 from botocore.exceptions import ClientError
 
-from read_api.service import get_slot_by_id, release_slot_seat, reserve_slot_seat, slot_id_for_datetime
+from shared.slots import get_slot_by_key, release_slot_seat, reserve_slot_seat, slot_id_for_datetime
+from shared.slots import slot_sk_for
 from shared.database import database_transaction, execute_query
 from shared.notifications import publish_appointment_notification
+from shared.reschedule_rules import MAX_RESCHEDULES, RESCHEDULE_CUTOFF_HOURS
 from shared.waitlist import hand_over_freed_seat
 from shared.observability import instrument, record
 
 logger = logging.getLogger(__name__)
-MAX_RESCHEDULES = 2
-CUTOFF_HOURS = 6
-
-
 class RescheduleRejected(Exception):
     pass
 
@@ -58,7 +56,7 @@ def validate(data: dict[str, Any]) -> dict[str, Any]:
     if int(appt.get("reschedule_count") or 0) >= MAX_RESCHEDULES:
         raise RescheduleRejected("Reschedule limit reached")
     original = _utc(appt["appointment_datetime"])
-    if (original - datetime.now(timezone.utc)).total_seconds() < CUTOFF_HOURS * 3600:
+    if (original - datetime.now(timezone.utc)).total_seconds() < RESCHEDULE_CUTOFF_HOURS * 3600:
         raise RescheduleRejected("Reschedule cutoff has passed")
 
     new_start = _utc(data["new_datetime"])
@@ -66,7 +64,8 @@ def validate(data: dict[str, Any]) -> dict[str, Any]:
     if new_start == original and new_type == str(appt["consultation_type_id"]):
         raise RescheduleRejected("The new slot is the same as the current one")
     target_id = slot_id_for_datetime(new_type, new_start)
-    target = get_slot_by_id(target_id)
+    target_sk = slot_sk_for(new_type, new_start)
+    target = get_slot_by_key(str(appt["doctor_id"]), target_sk)
     if not target or str(target.get("doctor_id")) != str(appt["doctor_id"]) or not target.get("is_active"):
         raise RescheduleRejected("Target slot is not available for the same doctor")
     if new_start <= datetime.now(timezone.utc):
@@ -84,6 +83,8 @@ def validate(data: dict[str, Any]) -> dict[str, Any]:
         "original_datetime": original.isoformat(),
         "original_consultation_type_id": str(appt["consultation_type_id"]),
         "target_slot_id": target_id,
+        "target_doctor_id": str(appt["doctor_id"]),
+        "target_slot_sk": target_sk,
         "new_datetime": new_start.isoformat(),
         "new_consultation_type_id": new_type,
         "reschedule_count": int(appt.get("reschedule_count") or 0),
@@ -91,7 +92,7 @@ def validate(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def claim_target(ctx: dict[str, Any]) -> dict[str, Any]:
-    target = get_slot_by_id(ctx["target_slot_id"])
+    target = get_slot_by_key(ctx["target_doctor_id"], ctx["target_slot_sk"])
     if not target:
         raise SlotFull("Target slot no longer exists")
     try:
@@ -134,7 +135,8 @@ def move_appointment(ctx: dict[str, Any]) -> dict[str, Any]:
 def release_original(ctx: dict[str, Any]) -> dict[str, Any]:
     if os.environ.get("ENABLE_FAULT_INJECTION", "false").lower() == "true" and ctx.get("fail_at") == "release_original":
         raise TransientSeatError("Injected release_original failure")
-    slot = get_slot_by_id(slot_id_for_datetime(ctx["original_consultation_type_id"], _utc(ctx["original_datetime"])))
+    original_slot_sk = slot_sk_for(ctx["original_consultation_type_id"], _utc(ctx["original_datetime"]))
+    slot = get_slot_by_key(ctx["doctor_id"], original_slot_sk)
     if not slot:
         raise TransientSeatError("Original slot is missing")
     try:
@@ -160,7 +162,7 @@ def revert_appointment(ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 def release_target(ctx: dict[str, Any]) -> dict[str, Any]:
-    target = get_slot_by_id(ctx["target_slot_id"])
+    target = get_slot_by_key(ctx["target_doctor_id"], ctx["target_slot_sk"])
     if target:
         release_slot_seat(target)
     phase = ctx.get("phase")

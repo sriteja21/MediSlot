@@ -13,8 +13,7 @@ from typing import Any
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
-from shared.metrics import emit_metric
-from shared.observability import instrument
+from shared.observability import instrument, record as emit_metric
 
 
 logger = logging.getLogger(__name__)
@@ -134,12 +133,7 @@ def _persist_pending(notification: dict[str, Any], now: int) -> dict[str, Any]:
 
 
 def _set_status(notification: dict[str, Any], status: str, now: int) -> None:
-    updates = {
-        "PUBLISHED": "published_at",
-        "SENT": "sent_at",
-        "UNDELIVERABLE": "failed_at",
-        "FAILED": "failed_at",
-    }
+    updates = {"PUBLISHED": "published_at", "FAILED": "failed_at"}
     expression = f"SET #status = :status, {updates[status]} = :now"
     if status == "FAILED":
         expression += ", retry_count = if_not_exists(retry_count, :zero) + :one"
@@ -175,6 +169,7 @@ def _publish_email(notification: dict[str, Any]) -> None:
 def _dispatch_one(notification: dict[str, Any]) -> bool:
     """Send one notification; return False when the queue should retry it."""
     persisted = _persist_pending(notification, int(time.time()))
+    # SENT and UNDELIVERABLE are retained as terminal states for old SES-era rows.
     if persisted.get("status") in {"PUBLISHED", "SENT", "UNDELIVERABLE"}:
         return True
     try:

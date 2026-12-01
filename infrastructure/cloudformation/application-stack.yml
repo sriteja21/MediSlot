@@ -153,7 +153,7 @@ Resources:
   # ==========================================================
   # SHARED PYTHON LAMBDA LAYER
   #
-  # Sources of truth: src/shared/ and src/read_api/service.py
+  # Source of truth: src/shared/, including the shared slot repository.
   # The GitHub Actions workflow generates the layer package at
   # <repo-root>/.build/lambda-layers/shared-python/python/shared/
   # before sam validate / sam build / sam deploy run.

@@ -24,11 +24,12 @@ from typing import Any
 
 import boto3
 
-from shared.booking import calculate_refund, load_refund_policy
+from shared.refunds import calculate_refund, load_refund_policy
 from shared.database import database_transaction, execute_query
 from shared.notifications import publish_appointment_notification
+from shared.reschedule_rules import MAX_RESCHEDULES, RESCHEDULE_CUTOFF_HOURS
 from shared.waitlist import hand_over_freed_seat
-from read_api.service import get_slot_by_id, slot_id_for_datetime
+from shared.slots import get_slot_by_id, slot_id_for_datetime
 from shared.observability import current_correlation_id, instrument, record
 
 logger = logging.getLogger(__name__)
@@ -36,8 +37,7 @@ logger.setLevel(logging.INFO)
 
 OWNER_COLUMN = {"patient": "patient_id", "doctor": "doctor_id"}  # fixed map, safe in SQL
 CANCEL_STATUS = {"patient": "CANCELLED_BY_PATIENT", "doctor": "CANCELLED_BY_DOCTOR"}
-RESCHEDULE_CUTOFF_HOURS = 6
-MAX_RESCHEDULES = 2
+_RESCHEDULE_NAME_PATTERN = re.compile(r"[0-9a-f-]{36}-\d+(?:-[0-9a-f]{8})?")
 _sfn = None
 
 
@@ -221,6 +221,14 @@ def _sfn_client() -> Any:
     return _sfn
 
 
+def _new_reschedule_name(appointment_id: str, next_count: int) -> str:
+    return f"{appointment_id}-{next_count}-{uuid.uuid4().hex[:8]}"
+
+
+def _valid_reschedule_name(name: str) -> bool:
+    return bool(_RESCHEDULE_NAME_PATTERN.fullmatch(name))
+
+
 def start_reschedule(appointment_id: str, patient_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     consultation_type_id = str(body.get("consultation_type_id") or "").strip()
     new_datetime = str(body.get("appointment_datetime") or "").strip()
@@ -252,7 +260,7 @@ def start_reschedule(appointment_id: str, patient_id: str, body: dict[str, Any])
     }
     if body.get("fail_at"):
         saga_input["fail_at"] = str(body["fail_at"])  # honoured only when fault injection is on
-    name = f"{appointment_id}-{count + 1}"
+    name = _new_reschedule_name(appointment_id, count + 1)
     client = _sfn_client()
     try:
         client.start_execution(
@@ -267,7 +275,7 @@ def start_reschedule(appointment_id: str, patient_id: str, body: dict[str, Any])
 
 
 def reschedule_status(name: str, patient_id: str) -> tuple[int, dict[str, Any]]:
-    if not re.fullmatch(r"[0-9a-f-]{36}-\d+", name):
+    if not _valid_reschedule_name(name):
         return 400, {"message": "Invalid reschedule ID."}
     arn = os.environ["RESCHEDULE_STATE_MACHINE_ARN"].replace(":stateMachine:", ":execution:") + f":{name}"
     client = _sfn_client()

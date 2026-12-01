@@ -1,1 +1,1 @@
-PyMySQL==1.1.1
+# PyMySQL is supplied by the shared Lambda layer.
