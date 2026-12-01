@@ -165,6 +165,7 @@ def slot_availability_state(
     return "available" if slot_free_seats(slot) > 0 else "full"
 
 
+
 def slot_id_for_datetime(consultation_type_id: str, appointment_datetime: datetime) -> str:
     """Build the deterministic slot ID for a consultation type and UTC start."""
     return f"{consultation_type_id}#{int(appointment_datetime.timestamp())}"
