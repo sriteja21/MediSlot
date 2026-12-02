@@ -28,6 +28,17 @@ def test_correlation_id_from_eventbridge_detail_via_sqs():
     assert obs.extract_correlation_id(event) == "req-fromevent1"
 
 
+def test_correlation_id_ignores_non_object_eventbridge_detail():
+    generated = obs.extract_correlation_id({"detail": "scheduled event"})
+    assert generated.startswith("req-")
+
+
+def test_correlation_id_ignores_non_object_detail_in_sqs_body():
+    event = {"Records": [{"body": json.dumps({"detail": "scheduled event"})}]}
+    generated = obs.extract_correlation_id(event)
+    assert generated.startswith("req-")
+
+
 def test_correlation_id_from_step_functions_input():
     assert obs.extract_correlation_id({"action": "validate", "input": {"correlation_id": "req-fromsfn01"}}) == "req-fromsfn01"
 

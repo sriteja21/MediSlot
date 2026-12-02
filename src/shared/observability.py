@@ -68,21 +68,29 @@ def extract_correlation_id(event: Any) -> str:
     if not isinstance(event, dict):
         return new_correlation_id()
 
-    headers = event.get("headers") or {}
-    for key, value in headers.items():
-        if str(key).lower() == CORRELATION_HEADER and _valid(value):
-            return _valid(value)
+    headers = event.get("headers")
+    if isinstance(headers, dict):
+        for key, value in headers.items():
+            if str(key).lower() == CORRELATION_HEADER and _valid(value):
+                return _valid(value)
 
     candidates: list[Any] = []
-    for record in event.get("Records") or []:
+    records = event.get("Records")
+    for record in records if isinstance(records, list) else []:
+        if not isinstance(record, dict):
+            continue
         try:
             body = json.loads(record.get("body") or "{}")
         except (TypeError, ValueError):
             continue
         if isinstance(body, dict):
             candidates.append(body.get("correlation_id"))
-            candidates.append((body.get("detail") or {}).get("correlation_id"))
-    candidates.append((event.get("detail") or {}).get("correlation_id"))
+            detail = body.get("detail")
+            if isinstance(detail, dict):
+                candidates.append(detail.get("correlation_id"))
+    detail = event.get("detail")
+    if isinstance(detail, dict):
+        candidates.append(detail.get("correlation_id"))
     candidates.append((event.get("input") or {}).get("correlation_id") if isinstance(event.get("input"), dict) else None)
     candidates.append(event.get("correlation_id"))
 

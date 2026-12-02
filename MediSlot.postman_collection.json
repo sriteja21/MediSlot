@@ -31,6 +31,8 @@
     { "key": "bookingRequestId", "value": "REPLACE_WITH_BOOKING_REQUEST_ID" },
     { "key": "offerId", "value": "REPLACE_WITH_WAITLIST_OFFER_ID" },
     { "key": "rescheduleName", "value": "REPLACE_WITH_RESCHEDULE_ID" },
+    { "key": "rescheduleIdempotencyKey", "value": "" },
+    { "key": "doctorAppointmentView", "value": "to_close" },
     { "key": "slotFrom", "value": "" },
     { "key": "slotTo", "value": "" },
     { "key": "slotStart", "value": "" },
@@ -416,6 +418,30 @@
           "request": { "method": "GET", "url": "{{baseUrl}}/{{stage}}/doctors/me/refunds" }
         },
         {
+          "name": "List doctor appointments (select view)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Doctor appointments response includes view, counts, and appointments', function () {",
+                  "  const data = pm.response.json();",
+                  "  pm.expect(data.view).to.be.oneOf(['upcoming', 'to_close', 'past', 'cancelled']);",
+                  "  pm.expect(data.counts).to.be.an('object');",
+                  "  pm.expect(data.appointments).to.be.an('array');",
+                  "  if (data.appointments[0]?.id) pm.collectionVariables.set('appointmentId', data.appointments[0].id);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/{{stage}}/doctors/me/appointments?view={{doctorAppointmentView}}"
+          }
+        },
+        {
           "name": "Cancel appointment (doctor)",
           "request": {
             "method": "POST",
@@ -626,20 +652,42 @@
           }
         },
         {
-          "name": "Start reschedule (choose a different future free slot)",
-          "event": [{
-            "listen": "test",
-            "script": {
-              "type": "text/javascript",
-              "exec": [
-                "const data = pm.response.json();",
-                "if (data.reschedule_id) pm.collectionVariables.set('rescheduleName', data.reschedule_id);"
-              ]
+          "name": "Start reschedule (re-run to test idempotent retry)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('rescheduleIdempotencyKey')) {",
+                  "  pm.collectionVariables.set('rescheduleIdempotencyKey', pm.variables.replaceIn('{{$guid}}'));",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Reschedule request is accepted', function () {",
+                  "  pm.response.to.have.status(202);",
+                  "});",
+                  "pm.test('Response contains a reschedule execution ID', function () {",
+                  "  const data = pm.response.json();",
+                  "  pm.expect(data.reschedule_id).to.be.a('string').and.not.empty;",
+                  "  pm.collectionVariables.set('rescheduleName', data.reschedule_id);",
+                  "});"
+                ]
+              }
             }
-          }],
+          ],
           "request": {
             "method": "POST",
-            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{rescheduleIdempotencyKey}}" }
+            ],
             "body": {
               "mode": "raw",
               "raw": "{\n  \"consultation_type_id\": \"{{consultationTypeId}}\",\n  \"appointment_datetime\": \"{{slotStart}}\"\n}",
