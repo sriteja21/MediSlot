@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import sys
 from datetime import timedelta
 from unittest import mock
 
@@ -24,6 +25,8 @@ promoter = _load("promoter_handler", "waitlist_promoter/handler.py")
 appointment = _load("appointment_handler", "appointment/handler.py")
 reminder = _load("reminder_handler", "reminder/handler.py")
 patient_waitlist = _load("patient_waitlist_actions", "patient/waitlist_actions.py")
+with mock.patch.dict(sys.modules, {"bcrypt": mock.MagicMock(), "jwt": mock.MagicMock()}):
+    auth = _load("auth_handler", "auth/handler.py")
 import shared.slots as slots  # noqa: E402
 import shared.waitlist as waitlist  # noqa: E402
 
@@ -97,6 +100,62 @@ def test_dispatcher_retries_temporary_failures():
         result = dispatcher.lambda_handler({"Records": [_record("AppointmentBooked", [
             {"user_id": "p1", "email": "p@x", "role": "patient"}])]}, None)
     assert result == {"batchItemFailures": [{"itemIdentifier": "m1"}]}
+
+
+def test_auth_subscription_updates_filter_for_existing_subscription(monkeypatch):
+    monkeypatch.setenv("SNS_NOTIFICATION_TOPIC_ARN", "arn:aws:sns:ap-south-1:123456789012:MediSlot")
+    client = mock.Mock()
+    client.subscribe.return_value = {"SubscriptionArn": "arn:aws:sns:ap-south-1:123456789012:MediSlot:sub-1"}
+    with mock.patch.object(auth.boto3, "client", return_value=client):
+        auth._subscribe_email_notifications("patient-1", "patient@example.com")
+    client.subscribe.assert_called_once()
+    assert client.subscribe.call_args.kwargs["Attributes"] == {
+        "FilterPolicy": json.dumps({"user_id": ["patient-1"]}),
+        "FilterPolicyScope": "MessageAttributes",
+    }
+    assert [call.kwargs for call in client.set_subscription_attributes.call_args_list] == [
+        {
+            "SubscriptionArn": "arn:aws:sns:ap-south-1:123456789012:MediSlot:sub-1",
+            "AttributeName": "FilterPolicy",
+            "AttributeValue": json.dumps({"user_id": ["patient-1"]}),
+        },
+        {
+            "SubscriptionArn": "arn:aws:sns:ap-south-1:123456789012:MediSlot:sub-1",
+            "AttributeName": "FilterPolicyScope",
+            "AttributeValue": "MessageAttributes",
+        },
+    ]
+
+
+def test_successful_login_synchronizes_notification_filter():
+    login_result = {"statusCode": 200, "body": {"user": {"user_id": "p1", "email": "p@example.com"}}}
+    with mock.patch.object(auth, "_authenticate", return_value=login_result), \
+         mock.patch.object(auth, "record"), \
+         mock.patch.object(auth, "_subscribe_email_notifications") as subscribe:
+        result = auth.login_user({"email": "p@example.com", "password": "pw"})
+    assert result is login_result
+    subscribe.assert_called_once_with("p1", "p@example.com")
+
+
+def test_waitlist_limit_query_failure_removes_created_entry():
+    full_slot = {
+        "slot_id": "ct#1",
+        "consultation_type_id": "ct",
+        "start_time": "2026-12-01T10:00:00Z",
+        "expires_at": 1,
+    }
+    table = mock.Mock()
+    with mock.patch.object(patient_waitlist, "get_slot_by_id", return_value=full_slot), \
+         mock.patch.object(patient_waitlist, "slot_availability_state", return_value="full"), \
+         mock.patch.object(patient_waitlist, "patient_holds_slot", return_value=False), \
+         mock.patch.object(patient_waitlist, "waitlist_table", return_value=table), \
+         mock.patch.object(patient_waitlist, "query_all_items", side_effect=RuntimeError("query failed")), \
+         mock.patch.object(patient_waitlist, "publish_waitlist_email"):
+        with pytest.raises(RuntimeError, match="query failed"):
+            patient_waitlist.join_waitlist("p1", "ct#1")
+    table.put_item.assert_called_once()
+    table.delete_item.assert_called_once()
+    assert table.delete_item.call_args.kwargs["Key"] == {"slot_ref": "ct#1", "patient_id": "p1"}
 
 
 def test_reschedule_steps_receive_validate_context():

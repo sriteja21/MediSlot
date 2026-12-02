@@ -824,7 +824,7 @@ def _subscribe_email_notifications(user_id: str, email: str) -> None:
     if not topic_arn:
         raise RuntimeError("SNS_NOTIFICATION_TOPIC_ARN is not configured.")
     sns = boto3.client("sns", region_name=os.environ.get("AWS_REGION", "ap-south-1"))
-    sns.subscribe(
+    response = sns.subscribe(
         TopicArn=topic_arn,
         Protocol="email",
         Endpoint=email,
@@ -833,6 +833,18 @@ def _subscribe_email_notifications(user_id: str, email: str) -> None:
             "FilterPolicyScope": "MessageAttributes",
         },
     )
+    subscription_arn = response.get("SubscriptionArn")
+    if subscription_arn and subscription_arn != "pending confirmation":
+        sns.set_subscription_attributes(
+            SubscriptionArn=subscription_arn,
+            AttributeName="FilterPolicy",
+            AttributeValue=json.dumps({"user_id": [str(user_id)]}),
+        )
+        sns.set_subscription_attributes(
+            SubscriptionArn=subscription_arn,
+            AttributeName="FilterPolicyScope",
+            AttributeValue="MessageAttributes",
+        )
  
  
 # ============================================================
@@ -1068,6 +1080,17 @@ def login_user(
     result = _authenticate(body, expected_role, correlation_id)
     if result.get("statusCode") == 200:
         record("LoginSuccesses")
+        user = result.get("body", {}).get("user") or {}
+        user_id = str(user.get("user_id") or "")
+        email = str(user.get("email") or "")
+        if user_id and email:
+            try:
+                _subscribe_email_notifications(user_id, email)
+            except Exception:
+                logger.exception(
+                    "Could not synchronize notification subscription filter. user_id=%s",
+                    user_id,
+                )
     elif result.get("statusCode") == 401:
         record("LoginFailures")
     return result

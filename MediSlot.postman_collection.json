@@ -20,14 +20,14 @@
     { "key": "stage", "value": "dev" },
     { "key": "accessToken", "value": "" },
     { "key": "refreshToken", "value": "" },
-    { "key": "patientEmail", "value": "patient@example.com" },
-    { "key": "doctorEmail", "value": "doctor@example.com" },
-    { "key": "password", "value": "ChangeThisPassword123!" },
-    { "key": "hospitalId", "value": "" },
-    { "key": "specialisationId", "value": "" },
-    { "key": "doctorId", "value": "" },
-    { "key": "consultationTypeId", "value": "" },
-    { "key": "appointmentId", "value": "REPLACE_WITH_APPOINTMENT_ID" },
+    { "key": "patientEmail", "value": "sriteja.a2103@gmail.com" },
+    { "key": "doctorEmail", "value": "sriteja.a21@gmail.com" },
+    { "key": "password", "value": "" },
+    { "key": "hospitalId", "value": "a0000000-0000-0000-0000-000000000001" },
+    { "key": "specialisationId", "value": "2,3" },
+    { "key": "doctorId", "value": "7d0c2505-4e92-4ad6-9edd-42d7030a5a8e" },
+    { "key": "consultationTypeId", "value": "e3af4d4a-8f71-4666-8054-661b8af7ab16" },
+    { "key": "appointmentId", "value": "d4c939f5-1647-56b4-8a5d-1810c69aaf8f" },
     { "key": "bookingRequestId", "value": "REPLACE_WITH_BOOKING_REQUEST_ID" },
     { "key": "offerId", "value": "REPLACE_WITH_WAITLIST_OFFER_ID" },
     { "key": "rescheduleName", "value": "REPLACE_WITH_RESCHEDULE_ID" },
@@ -39,7 +39,7 @@
     { "key": "slotId", "value": "" },
     { "key": "availabilityId", "value": "REPLACE_WITH_AVAILABILITY_ID" },
     { "key": "blackoutId", "value": "REPLACE_WITH_BLACKOUT_ID" },
-    { "key": "consultationTypeRecordId", "value": "REPLACE_WITH_DOCTOR_CONSULTATION_TYPE_ID" }
+    { "key": "consultationTypeRecordId", "value": "e3af4d4a-8f71-4666-8054-661b8af7ab16" }
   ],
   "item": [
     {

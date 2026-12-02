@@ -134,6 +134,10 @@ Resources:
                 Effect: Allow
                 Action: sns:Subscribe
                 Resource: !Sub "arn:${AWS::Partition}:sns:${Region}:${AWS::AccountId}:MediSlot-Notifications-${Environment}"
+              - Sid: UpdateAccountNotificationSubscriptionFilter
+                Effect: Allow
+                Action: sns:SetSubscriptionAttributes
+                Resource: !Sub "arn:${AWS::Partition}:sns:${Region}:${AWS::AccountId}:MediSlot-Notifications-${Environment}:*"
 
         # Authentication needs refresh-token operations.
         # TransactWriteItems supports atomic token rotation when

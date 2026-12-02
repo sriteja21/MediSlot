@@ -66,11 +66,23 @@ def join_waitlist(patient_id: str, slot_id: str) -> tuple[int, dict[str, Any]]:
             return 200, {"message": "You are already on this waitlist.", "joined_at": joined_at}
         raise
 
-    count = len(query_all_items(
-        waitlist_table(),
-        IndexName="gsi_patient",
-        KeyConditionExpression=Key("patient_id").eq(patient_id) & Key("slot_start").gt(""),
-    ))
+    try:
+        count = len(query_all_items(
+            waitlist_table(),
+            IndexName="gsi_patient",
+            KeyConditionExpression=Key("patient_id").eq(patient_id) & Key("slot_start").gt(""),
+        ))
+    except Exception:
+        logger.exception("Could not verify waitlist limit after creating entry; removing the entry.")
+        try:
+            waitlist_table().delete_item(
+                Key={"slot_ref": slot_id, "patient_id": patient_id},
+                ConditionExpression="joined_at = :joined_at",
+                ExpressionAttributeValues={":joined_at": joined_at},
+            )
+        except Exception:
+            logger.exception("Could not remove waitlist entry after the limit check failed.")
+        raise
     if count > 5:
         waitlist_table().delete_item(Key={"slot_ref": slot_id, "patient_id": patient_id})
         return 409, {"message": "A patient can join at most five waitlists."}

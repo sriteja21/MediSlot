@@ -21,6 +21,8 @@ MediSlot is an AWS-hosted doctor portal and appointment platform. The checked-in
 
 ## Milestone 6 Components
 
+Successful logins also synchronize the SNS `user_id` filter on confirmed email subscriptions, including existing subscriptions, so topic notifications are delivered only to their intended account.
+
 | Component | Owns | Triggered by |
 |---|---|---|
 | `src/appointment` | appointment status, refunds, payment settlement | cancel (both roles), complete, no-show, reschedule start/status |
