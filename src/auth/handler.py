@@ -1441,6 +1441,10 @@ def lambda_handler(
                 },
             }
  
+        logger.info(
+            "Authentication request completed.",
+            extra={"method": method, "path": path, "status_code": result["statusCode"]},
+        )
         return response(
             result["statusCode"],
             result["body"],

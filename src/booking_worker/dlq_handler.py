@@ -30,11 +30,14 @@ def _appointment_status(appointment_id):
 @instrument
 def lambda_handler(event, context):
     failures = []
-    for record in event.get("Records", []):
+    records = event.get("Records", [])
+    logger.info("Booking DLQ batch received.", extra={"record_count": len(records)})
+    for record in records:
         try:
             user_id, scope_key = _request_from_message(record)
             request = _get_request(user_id, scope_key)
             if not request or request.get("status") in TERMINAL_STATUSES:
+                logger.info("Booking DLQ record already completed.")
                 continue
 
             request["user_id"], request["scope_key"] = user_id, scope_key
@@ -47,12 +50,19 @@ def lambda_handler(event, context):
                 # RDS committed; only the request status update was lost. If the
                 # appointment was cancelled since, the cancel already freed the seat.
                 _mark_confirmed(request, appointment_id, status not in CANCELLED)
+                logger.info("Booking DLQ recovered the committed appointment.")
             elif request.get("slot_reserved"):
                 _release_reserved_slot_and_decline(request, FAILURE_MESSAGE)
+                logger.info("Booking DLQ released the reserved seat and declined the request.")
             else:
                 _mark_declined(request, FAILURE_MESSAGE, slot_reserved=False)
+                logger.info("Booking DLQ declined the request without a reserved seat.")
         except Exception:
             logger.exception("DLQ processor failed for a record.")
             record_metric("BookingDlqProcessingFailures")
             failures.append({"itemIdentifier": record.get("messageId", "")})
+    logger.info(
+        "Booking DLQ batch completed.",
+        extra={"record_count": len(records), "failed_count": len(failures)},
+    )
     return {"batchItemFailures": failures}

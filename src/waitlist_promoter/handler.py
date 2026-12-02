@@ -124,7 +124,9 @@ def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -
 @instrument
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, list[dict[str, str]]]:
     failures: list[dict[str, str]] = []
-    for record in event.get("Records", []):
+    records = event.get("Records", [])
+    logger.info("Waitlist promotion batch received.", extra={"record_count": len(records)})
+    for record in records:
         try:
             envelope = json.loads(record.get("body") or "{}")
             detail = envelope.get("detail") or {}
@@ -139,9 +141,17 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, list[dict[s
                 offer = promote_waitlist(slot, seat_already_held=bool(detail.get("seat_held")))
                 if offer:
                     emit_metric("WaitlistPromotions")
-                    logger.info("Created waitlist offer %s.", offer["offer_id"])
+                    logger.info("Waitlist offer created.")
+                else:
+                    logger.info("No eligible waitlist entry remained for the held seat.")
+            else:
+                logger.warning("Waitlist promotion skipped because the slot was not found.")
         except Exception:
             logger.exception("Waitlist promotion failed.")
             record_metric("WaitlistPromotionFailures")
             failures.append({"itemIdentifier": record.get("messageId", "")})
+    logger.info(
+        "Waitlist promotion batch completed.",
+        extra={"record_count": len(records), "failed_count": len(failures)},
+    )
     return {"batchItemFailures": failures}

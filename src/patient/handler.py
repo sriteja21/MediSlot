@@ -538,13 +538,16 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
     if path_parts and path_parts[0] in {"dev", "test", "prod", "v1", "v2"}:
         path_parts = path_parts[1:]
     path = "/" + "/".join(path_parts)
+    logger.info("Patient request received.", extra={"method": method})
 
     authorizer = request_context.get("authorizer") or {}
     if str(authorizer.get("role", "")).lower() != "patient":
+        logger.warning("Patient request rejected: patient role is required.")
         return _response(403, {"message": "Patient role required."})
 
     patient_id = _get_patient_id(authorizer)
     if not patient_id:
+        logger.warning("Patient request rejected: authentication context is missing.")
         return _response(401, {"message": "Authentication required."})
 
     if method == "GET" and path == "/patients/me":
@@ -718,6 +721,7 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
         if not slot_id:
             return _response(400, {"message": "slot_id is required."})
         status_code, response = join_waitlist(patient_id, slot_id)
+        logger.info("Patient waitlist join processed.", extra={"status_code": status_code})
         return _response(status_code, response)
 
     if method == "DELETE" and path == "/patients/me/waitlists":
@@ -726,10 +730,12 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
         if not slot_id:
             return _response(400, {"message": "slot_id is required."})
         status_code, response = remove_waitlist(patient_id, slot_id)
+        logger.info("Patient waitlist removal processed.", extra={"status_code": status_code})
         return _response(status_code, response)
 
     if method == "POST" and len(path_parts) == 5 and path_parts[:3] == ["patients", "me", "waitlist-offers"]:
         status_code, response = accept_waitlist_offer(patient_id, path_parts[3])
+        logger.info("Patient waitlist offer acceptance processed.", extra={"status_code": status_code})
         return _response(status_code, response)
 
     if (
@@ -768,6 +774,8 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
             appointment_dt_utc,
             idempotency_key,
         )
+        logger.info("Patient booking request submitted.", extra={"status_code": status_code})
         return _response(status_code, response)
 
+    logger.warning("Patient request route not found.", extra={"method": method})
     return _response(404, {"message": "Patient route not found."})

@@ -37,6 +37,7 @@ def _send_reminders(
             ORDER BY appointment_datetime LIMIT %s""",
         (BATCH_SIZE,),
     )
+    logger.info("Reminder appointments loaded.", extra={"event_type": event_type, "row_count": len(rows)})
     sent = 0
     failures: list[str] = []
     for row in rows:
@@ -62,6 +63,10 @@ def _send_reminders(
         except Exception:
             failures.append(str(row.get("appointment_id", "unknown")))
             logger.exception("Reminder failed for %s.", row["appointment_id"])
+    logger.info(
+        "Reminder batch completed.",
+        extra={"event_type": event_type, "sent_count": sent, "failed_count": len(failures)},
+    )
     return sent, failures
 
 
@@ -80,6 +85,7 @@ def _mark_no_shows() -> tuple[int, list[str]]:
            ORDER BY a.appointment_datetime LIMIT %s""",
         (NO_SHOW_GRACE_MINUTES, BATCH_SIZE),
     )
+    logger.info("No-show candidates loaded.", extra={"row_count": len(rows)})
     policy = load_refund_policy() if rows else None
     changed = 0
     failures: list[str] = []
@@ -120,11 +126,16 @@ def _mark_no_shows() -> tuple[int, list[str]]:
         except Exception:
             failures.append(str(row.get("appointment_id", "unknown")))
             logger.exception("No-show update failed for %s.", row["appointment_id"])
+    logger.info(
+        "No-show batch completed.",
+        extra={"marked_count": changed, "failed_count": len(failures)},
+    )
     return changed, failures
 
 
 @instrument
 def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[str, Any]:
+    logger.info("Reminder and no-show run started.")
     reminders = 0
     no_shows = 0
     failures: list[str] = []
@@ -143,7 +154,15 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
         logger.exception("No-show phase failed.")
         failures.append(f"NO_SHOW:phase:{exc}")
     if failures:
+        logger.error(
+            "Reminder and no-show run completed with failures.",
+            extra={"reminder_count": reminders, "no_show_count": no_shows, "failure_count": len(failures)},
+        )
         raise RuntimeError(
             f"Reminder/no-show run completed with {len(failures)} failure(s)."
         )
+    logger.info(
+        "Reminder and no-show run completed.",
+        extra={"reminder_count": reminders, "no_show_count": no_shows},
+    )
     return {"reminders_sent": reminders, "no_shows_marked": no_shows}

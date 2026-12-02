@@ -324,13 +324,14 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
     if path_parts and path_parts[0] in {"dev", "test", "prod", "v1", "v2"}:
         path_parts = path_parts[1:]
     path = "/" + "/".join(path_parts)
-
+    logger.info("Read API request received.", extra={"method": method, "role": role})
     try:
         if path == "/doctors/me/consultation-types":
             if role != "doctor":
                 return _response(403, {"error": "Forbidden: Doctor role required."})
             query_params = event.get("queryStringParameters") or {}
             include_all = str(query_params.get("all") or "").lower() == "true"
+            logger.info("Loading doctor consultation types.", extra={"include_all": include_all})
             return _response(
                 200,
                 _doctor_consultation_types(user_id, include_all),
@@ -349,12 +350,14 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
             doctor = _patient_doctor_profile(doctor_id)
             if not doctor:
                 return _response(404, {"message": "Doctor profile not found."})
+            logger.info("Patient doctor profile loaded.")
             return _response(200, {"doctor": doctor})
 
         if path != "/slots":
+            logger.warning("Read API route not found.")
             return _response(404, {"message": "Route not found."})
     except Exception:
-        logger.exception("Unable to load read API data for path=%s.", path)
+        logger.exception("Unable to load read API data.", extra={"role": role})
         return _response(500, {"message": "Unable to load requested data."})
 
     query_params = event.get("queryStringParameters") or {}
@@ -386,6 +389,7 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
                 str(query_params.get("consultation_type_id") or "").strip(),
                 str(query_params.get("include_full") or "").lower() == "true",
             )
+            logger.info("Patient slot range loaded.", extra={"status_code": status_code})
             return _response(status_code, payload)
 
     if not raw_date:
@@ -423,7 +427,9 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
             try:
                 payload = _doctor_schedule(user_id, selected_date, timezone_name)
             except ZoneInfoNotFoundError:
+                logger.error("Doctor timezone is not available.")
                 return _response(400, {"error": "Doctor timezone is invalid."})
+            logger.info("Doctor schedule loaded.")
             return _response(200, payload)
 
         doctor_id = str(query_params.get("doctor_id") or "").strip()
@@ -436,6 +442,7 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
             str(query_params.get("consultation_type_id") or "").strip(),
             False,
         )
+        logger.info("Patient slots loaded.", extra={"status_code": status_code})
         return _response(status_code, payload)
     except Exception:
         logger.exception("Unable to load slot data for role=%s.", role)

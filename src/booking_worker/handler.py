@@ -594,11 +594,18 @@ def _process_booking(user_id: str, scope_key: str) -> dict[str, Any]:
 @instrument
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     failures: list[dict[str, str]] = []
-    for record in event.get("Records", []):
+    records = event.get("Records", [])
+    logger.info("Booking batch received.", extra={"record_count": len(records)})
+    for record in records:
         message_id = str(record.get("messageId") or "")
         try:
             user_id, scope_key = _request_from_message(record)
+            logger.info("Booking request loaded from queue.")
             result = _process_booking(user_id, scope_key)
+            logger.info(
+                "Booking request processed.",
+                extra={"booking_status": result.get("status", "UNKNOWN")},
+            )
             notification = result.get("notification")
             if notification:
                 try:
@@ -617,4 +624,8 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             logger.exception("Booking worker failed to process a queue message.")
             if message_id:
                 failures.append({"itemIdentifier": message_id})
+    logger.info(
+        "Booking batch completed.",
+        extra={"record_count": len(records), "failed_count": len(failures)},
+    )
     return {"batchItemFailures": failures}

@@ -198,6 +198,8 @@ def publish_rescheduled(ctx: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         # The reschedule itself succeeded; never fail the saga over email.
         logger.exception("Reschedule event failed for %s.", ctx["appointment_id"])
+    else:
+        logger.info("Reschedule notification event published.")
     return {"published": True}
 
 
@@ -215,9 +217,15 @@ ACTIONS = {
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     action = str(event.get("action") or "")
     data = event.get("input") or {}
+    logger.info("Reschedule action received.", extra={"action": action or "validate"})
     if action == "validate":
-        return validate(data)
+        result = validate(data)
+        logger.info("Reschedule validation completed.")
+        return result
     if action not in ACTIONS:
+        logger.error("Unknown reschedule action.", extra={"action": action})
         raise ValueError(f"Unknown reschedule action: {action}")
     ctx = {**data, **(data.get("ctxValidate") or {}), "phase": event.get("phase")}
-    return ACTIONS[action](ctx)
+    result = ACTIONS[action](ctx)
+    logger.info("Reschedule action completed.", extra={"action": action})
+    return result

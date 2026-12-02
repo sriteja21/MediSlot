@@ -176,7 +176,10 @@ def _dispatch_one(notification: dict[str, Any]) -> bool:
         _publish_email(notification)
     except (BotoCoreError, ClientError, RuntimeError) as exc:
         _set_status(notification, "FAILED", int(time.time()))
-        logger.error("Notification delivery failed; queue retry will be used: %s", exc)
+        logger.error(
+            "Notification delivery failed; queue retry will be used.",
+            extra={"error_type": type(exc).__name__},
+        )
         return False
     _set_status(notification, "PUBLISHED", int(time.time()))
     emit_metric("NotificationsDispatched")
@@ -186,16 +189,31 @@ def _dispatch_one(notification: dict[str, Any]) -> bool:
 @instrument
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, list[dict[str, str]]]:
     failures: list[dict[str, str]] = []
-    for record in event.get("Records", []):
+    records = event.get("Records", [])
+    logger.info("Notification batch received.", extra={"record_count": len(records)})
+    for record in records:
         message_id = str(record.get("messageId") or "")
         try:
             # Every recipient is attempted; on redelivery SENT rows are skipped,
             # so nobody receives a second copy.
-            results = [_dispatch_one(n) for n in _notifications_from_record(record)]
+            notifications = _notifications_from_record(record)
+            results = [_dispatch_one(n) for n in notifications]
             ok = all(results)
+            logger.info(
+                "Notification record processed.",
+                extra={
+                    "event_type": notifications[0]["event_type"] if notifications else "empty",
+                    "notification_count": len(notifications),
+                    "failed_count": sum(not result for result in results),
+                },
+            )
         except Exception:
             logger.exception("Notification dispatcher could not process a record.")
             ok = False
         if not ok and message_id:
             failures.append({"itemIdentifier": message_id})
+    logger.info(
+        "Notification batch completed.",
+        extra={"record_count": len(records), "failed_count": len(failures)},
+    )
     return {"batchItemFailures": failures}

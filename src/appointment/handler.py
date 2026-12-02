@@ -149,8 +149,13 @@ def _notify(appt: dict[str, Any], event_type: str, message: str) -> None:
 def cancel_appointment(appointment_id: str, role: str, actor_id: str) -> tuple[int, dict[str, Any]]:
     appt = _load_appointment(appointment_id, role, actor_id)
     if not appt:
+        logger.warning("Appointment cancellation rejected: appointment not found.")
         return 404, {"message": "Appointment not found."}
     if appt["appointment_status"] != "CONFIRMED":
+        logger.warning(
+            "Appointment cancellation rejected: appointment is not confirmed.",
+            extra={"status": appt["appointment_status"]},
+        )
         return 409, {"message": "Only confirmed appointments can be cancelled."}
 
     start = appt["appointment_datetime"]
@@ -160,12 +165,14 @@ def cancel_appointment(appointment_id: str, role: str, actor_id: str) -> tuple[i
     )
     status = CANCEL_STATUS[role]
     _close_appointment(appt, status, refund)
+    logger.info("Appointment cancellation saved.", extra={"status": status})
     record_cancellation(role, refund, bool(appt.get("payment_id")))
 
     try:
         slot = get_slot_by_id(slot_id_for_datetime(str(appt["consultation_type_id"]), start))
         if slot:
             hand_over_freed_seat(slot)
+            logger.info("Cancelled appointment seat handed over.")
         else:
             logger.warning("Slot for cancelled appointment %s is missing.", appointment_id)
     except Exception:
@@ -174,6 +181,7 @@ def cancel_appointment(appointment_id: str, role: str, actor_id: str) -> tuple[i
     who = "You" if role == "patient" else "Your doctor"
     _notify(appt, f"APPOINTMENT_{status}",
             f"{who} cancelled the appointment. Refund ledger amount: INR {refund['refund_amount']:.2f}.")
+    logger.info("Appointment cancellation completed.", extra={"status": status})
     return 200, {
         "appointment_id": appointment_id,
         "status": status,
@@ -186,10 +194,16 @@ def cancel_appointment(appointment_id: str, role: str, actor_id: str) -> tuple[i
 def _closable_by_doctor(appointment_id: str, doctor_id: str) -> tuple[dict[str, Any] | None, tuple[int, dict] | None]:
     appt = _load_appointment(appointment_id, "doctor", doctor_id)
     if not appt:
+        logger.warning("Appointment update rejected: appointment not found.")
         return None, (404, {"message": "Appointment not found."})
     if appt["appointment_status"] != "CONFIRMED":
+        logger.warning(
+            "Appointment update rejected: appointment is not confirmed.",
+            extra={"status": appt["appointment_status"]},
+        )
         return None, (409, {"message": "Only confirmed appointments can be closed."})
     if appt["appointment_datetime"] > datetime.now(timezone.utc):
+        logger.warning("Appointment update rejected: appointment has not started.")
         return None, (409, {"message": "The appointment has not started yet."})
     return appt, None
 
@@ -205,6 +219,7 @@ def complete_appointment(appointment_id: str, doctor_id: str) -> tuple[int, dict
         "UPDATE payments SET payment_status = 'SUCCESS' "
         "WHERE appointment_id = %s AND payment_status = 'INITIATED'",
     )
+    logger.info("Appointment marked as completed.")
     record("AppointmentsCompleted")
     _notify(appt, "APPOINTMENT_COMPLETED", "Your appointment has been marked as completed.")
     return 200, {"appointment_id": appointment_id, "status": "COMPLETED"}
@@ -219,6 +234,7 @@ def mark_no_show(appointment_id: str, doctor_id: str) -> tuple[int, dict[str, An
         cancellation_by="no_show", policy=load_refund_policy(),
     )
     _close_appointment(appt, "NO_SHOW", refund)
+    logger.info("Appointment marked as no-show.")
     record_cancellation("no_show", refund, bool(appt.get("payment_id")))
     record("NoShows")
     _notify(appt, "NO_SHOW", "Your appointment was marked as missed.")
@@ -262,7 +278,9 @@ def _start_reschedule_execution(
             result["message"] = (
                 "The new slot could not be confirmed; your original appointment is unchanged."
             )
+        logger.info("Existing reschedule execution found.", extra={"status": status})
         return 202, result
+    logger.info("Reschedule execution started.")
     return 202, {
         "reschedule_id": name,
         "status": "PENDING",
@@ -279,12 +297,15 @@ def start_reschedule(
     consultation_type_id = str(body.get("consultation_type_id") or "").strip()
     new_datetime = str(body.get("appointment_datetime") or "").strip()
     if not consultation_type_id or not new_datetime:
+        logger.warning("Reschedule rejected: required appointment details are missing.")
         return 400, {"message": "consultation_type_id and appointment_datetime are required."}
     if not _IDEMPOTENCY_KEY_PATTERN.fullmatch(idempotency_key):
+        logger.warning("Reschedule rejected: idempotency key is missing or invalid.")
         return 400, {"message": "A valid Idempotency-Key header is required."}
     try:
         normalized_datetime = _utc(new_datetime)
     except ValueError:
+        logger.warning("Reschedule rejected: appointment datetime is invalid.")
         return 400, {"message": "appointment_datetime must be ISO-8601."}
 
     if not _idempotency_table:
@@ -313,6 +334,7 @@ def start_reschedule(
 
     if existing and int(existing.get("expires_at", 0)) > now:
         if existing.get("request_hash") != request_hash:
+            logger.warning("Reschedule rejected: idempotency key was reused for another request.")
             return 409, {
                 "message": "This idempotency key was already used for a different reschedule request."
             }
@@ -320,18 +342,26 @@ def start_reschedule(
         execution_input = str(existing.get("execution_input") or "")
         if not _valid_reschedule_name(name) or not execution_input:
             raise RuntimeError("The stored reschedule idempotency record is incomplete.")
+        logger.info("Reschedule request matched an existing idempotency record.")
         return _start_reschedule_execution(_sfn_client(), name, execution_input)
 
     appt = _load_appointment(appointment_id, "patient", patient_id)
     if not appt:
+        logger.warning("Reschedule rejected: appointment not found.")
         return 404, {"message": "Appointment not found."}
     if appt["appointment_status"] != "CONFIRMED":
+        logger.warning(
+            "Reschedule rejected: appointment is not confirmed.",
+            extra={"status": appt["appointment_status"]},
+        )
         return 409, {"message": "Only confirmed appointments can be rescheduled."}
     hours_left = (appt["appointment_datetime"] - datetime.now(timezone.utc)).total_seconds() / 3600
     if hours_left < RESCHEDULE_CUTOFF_HOURS:
+        logger.warning("Reschedule rejected: appointment is inside the cutoff window.")
         return 409, {"message": f"Appointments can be rescheduled up to {RESCHEDULE_CUTOFF_HOURS} hours before they start."}
     count = int(appt.get("reschedule_count") or 0)
     if count >= MAX_RESCHEDULES:
+        logger.warning("Reschedule rejected: maximum reschedule count reached.")
         return 409, {"message": f"An appointment can be rescheduled at most {MAX_RESCHEDULES} times."}
 
     saga_input = {
@@ -369,6 +399,7 @@ def start_reschedule(
         if not existing or int(existing.get("expires_at", 0)) <= now:
             raise RuntimeError("Could not read the existing reschedule idempotency record.")
         if existing.get("request_hash") != request_hash:
+            logger.warning("Reschedule rejected: idempotency key was reused for another request.")
             return 409, {
                 "message": "This idempotency key was already used for a different reschedule request."
             }
@@ -426,9 +457,16 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
     authorizer = (event.get("requestContext") or {}).get("authorizer") or {}
     actor_id = str(authorizer.get("userId") or "").strip()
     role = str(authorizer.get("role") or "").lower()
+    action = parts[-1] if parts else "unknown"
+    logger.info(
+        "Appointment request received.",
+        extra={"method": method, "role": role or "unknown", "action": action},
+    )
     if not actor_id or role not in OWNER_COLUMN:
+        logger.warning("Appointment request rejected: authentication is missing or invalid.")
         return _response(401, {"message": "Authentication required."})
     if not parts or parts[0] != f"{role}s":
+        logger.warning("Appointment request rejected: route is not available for this role.")
         return _response(403, {"message": "This route is not available for your role."})
 
     params = event.get("pathParameters") or {}
@@ -437,8 +475,8 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
             return _response(*reschedule_status(str(params.get("reschedule_name") or ""), actor_id))
 
         appointment_id = str(params.get("appointment_id") or "").strip()
-        action = parts[-1] if parts else ""
         if method != "POST" or not appointment_id:
+            logger.warning("Appointment request rejected: route or appointment ID is invalid.")
             return _response(404, {"message": "Route not found."})
         if action == "cancel":
             return _response(*cancel_appointment(appointment_id, role, actor_id))
@@ -457,8 +495,10 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
                 body if isinstance(body, dict) else {},
                 _request_header(event, "Idempotency-Key"),
             ))
+        logger.warning("Appointment request rejected: action is not supported.")
         return _response(404, {"message": "Route not found."})
     except Conflict as exc:
+        logger.warning("Appointment request conflict: %s", exc)
         return _response(409, {"message": str(exc)})
     except Exception:
         logger.exception("Appointment request failed.")

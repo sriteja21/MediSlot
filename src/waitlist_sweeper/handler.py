@@ -4,6 +4,7 @@ The held seat stays held; a WaitlistOfferExpired event lets the promoter offer
 it to the next waiter or release it.
 """
 
+import logging
 import time
 from typing import Any
 
@@ -14,6 +15,8 @@ from shared.observability import record as emit_metric
 from shared.waitlist import publish_waitlist_email, query_all_items, waitlist_offer_table
 from shared.observability import instrument
 
+logger = logging.getLogger(__name__)
+
 
 def expire_waitlist_offers() -> int:
     now = int(time.time())
@@ -22,6 +25,7 @@ def expire_waitlist_offers() -> int:
         IndexName="gsi_live",
         KeyConditionExpression=Key("live_shard").eq("ACTIVE") & Key("expires_at").lte(now),
     )
+    logger.info("Expired waitlist offers loaded.", extra={"offer_count": len(expired)})
     processed = 0
     for offer in expired:
         try:
@@ -34,6 +38,7 @@ def expire_waitlist_offers() -> int:
             )
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                logger.info("Waitlist offer expiry skipped because offer state changed.")
                 continue
             raise
         # The seat stays held; the promoter offers it to the next waiter or releases it.
@@ -49,12 +54,15 @@ def expire_waitlist_offers() -> int:
             },
         )
         processed += 1
+    logger.info("Waitlist offer expiry pass completed.", extra={"expired_count": processed})
     return processed
 
 
 @instrument
 def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[str, int]:
+    logger.info("Waitlist sweeper run started.")
     processed = expire_waitlist_offers()
     if processed:
         emit_metric("OffersExpired", processed)
+    logger.info("Waitlist sweeper run completed.", extra={"expired_count": processed})
     return {"expired_offers_processed": processed}

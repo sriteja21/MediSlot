@@ -1750,6 +1750,10 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
                 {"error": f"Method {method} not allowed for {raw_path}"},
             )
 
+        logger.info(
+            "Doctor route accepted.",
+            extra={"method": method, "route": route_pattern},
+        )
         body = get_request_body(event)
         query_params = event.get("queryStringParameters") or {}
 
