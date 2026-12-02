@@ -1,6 +1,7 @@
 const DOCTORS_PER_PAGE = 8;
 const AVAILABILITY_WINDOW_DAYS = 30;
 const PENDING_BOOKING_STORAGE_KEY = 'medislotPendingBooking';
+const PENDING_RESCHEDULE_STORAGE_KEY = 'medislotPendingReschedule';
 const RESCHEDULE_CUTOFF_HOURS = 6;
 const MAX_RESCHEDULES = 2;
 let doctorPage = 1;
@@ -1475,25 +1476,65 @@ async function confirmReschedule() {
   if (!rescheduleAppointment || !rescheduleSlot) return;
   const button = document.getElementById('confirmReschedule');
   const message = document.getElementById('rescheduleError');
+  const appointmentId = String(rescheduleAppointment.id);
+  const consultationTypeId = String(rescheduleSlot.consultation_type_id);
+  const appointmentDatetime = rescheduleSlot.start_time;
+  const request = { appointmentId, consultationTypeId, appointmentDatetime };
+  let pending;
+  try {
+    pending = JSON.parse(sessionStorage.getItem(PENDING_RESCHEDULE_STORAGE_KEY) || 'null');
+  } catch {
+    sessionStorage.removeItem(PENDING_RESCHEDULE_STORAGE_KEY);
+  }
+  if (pending && (
+    typeof pending.key !== 'string'
+    || !pending.appointmentId
+    || !pending.consultationTypeId
+    || !pending.appointmentDatetime
+  )) {
+    sessionStorage.removeItem(PENDING_RESCHEDULE_STORAGE_KEY);
+    pending = null;
+  }
+  if (pending && (
+    pending.appointmentId !== request.appointmentId
+    || pending.consultationTypeId !== request.consultationTypeId
+    || pending.appointmentDatetime !== request.appointmentDatetime
+  )) {
+    message.textContent = 'A previous reschedule is still being confirmed. Retry that same time before starting another reschedule.';
+    message.hidden = false;
+    return;
+  }
+  if (!pending) {
+    pending = { ...request, key: createIdempotencyKey() };
+    sessionStorage.setItem(PENDING_RESCHEDULE_STORAGE_KEY, JSON.stringify(pending));
+  }
   button.disabled = true;
   button.textContent = 'Moving your appointment...';
   message.hidden = true;
   try {
     const started = await fetchJson(
-      `/api/patient/appointments/${encodeURIComponent(rescheduleAppointment.id)}/reschedule`,
+      `/api/patient/appointments/${encodeURIComponent(appointmentId)}/reschedule`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': pending.key,
+        },
         body: JSON.stringify({
-          consultation_type_id: rescheduleSlot.consultation_type_id,
-          appointment_datetime: rescheduleSlot.start_time,
+          consultation_type_id: consultationTypeId,
+          appointment_datetime: appointmentDatetime,
         }),
       },
     );
+    pending.rescheduleId = started.reschedule_id;
+    sessionStorage.setItem(PENDING_RESCHEDULE_STORAGE_KEY, JSON.stringify(pending));
     const result = await waitForReschedule(started.reschedule_id);
+    if (result.status !== 'PENDING') {
+      sessionStorage.removeItem(PENDING_RESCHEDULE_STORAGE_KEY);
+    }
     document.getElementById('rescheduleDialog').close();
     if (result.status === 'SUCCEEDED') {
-      showNotice(`Rescheduled to ${formatVisitTime(rescheduleSlot.start_time)}.`, 'success');
+      showNotice(`Rescheduled to ${formatVisitTime(appointmentDatetime)}.`, 'success');
     } else {
       showNotice(result.message || 'That time could not be confirmed. Your original appointment is unchanged.', 'warning');
     }
@@ -1507,6 +1548,57 @@ async function confirmReschedule() {
   }
 }
 
+async function resumePendingReschedule() {
+  let pending;
+  try {
+    pending = JSON.parse(sessionStorage.getItem(PENDING_RESCHEDULE_STORAGE_KEY) || 'null');
+  } catch {
+    sessionStorage.removeItem(PENDING_RESCHEDULE_STORAGE_KEY);
+    return;
+  }
+  if (!pending) return;
+  if (
+    typeof pending.key !== 'string'
+    || !pending.appointmentId
+    || !pending.consultationTypeId
+    || !pending.appointmentDatetime
+  ) {
+    sessionStorage.removeItem(PENDING_RESCHEDULE_STORAGE_KEY);
+    return;
+  }
+
+  try {
+    const started = await fetchJson(
+      `/api/patient/appointments/${encodeURIComponent(pending.appointmentId)}/reschedule`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': pending.key,
+        },
+        body: JSON.stringify({
+          consultation_type_id: pending.consultationTypeId,
+          appointment_datetime: pending.appointmentDatetime,
+        }),
+      },
+    );
+    pending.rescheduleId = started.reschedule_id;
+    sessionStorage.setItem(PENDING_RESCHEDULE_STORAGE_KEY, JSON.stringify(pending));
+    const result = await waitForReschedule(started.reschedule_id);
+    if (result.status === 'PENDING') return;
+    sessionStorage.removeItem(PENDING_RESCHEDULE_STORAGE_KEY);
+    showNotice(
+      result.status === 'SUCCEEDED'
+        ? `Rescheduled to ${formatVisitTime(pending.appointmentDatetime)}.`
+        : result.message || 'That time could not be confirmed. Your original appointment is unchanged.',
+      result.status === 'SUCCEEDED' ? 'success' : 'warning',
+    );
+    refreshCurrentPage();
+  } catch (error) {
+    showNotice(error.message || 'Could not check the pending reschedule.', 'warning');
+  }
+}
+
 async function waitForReschedule(rescheduleId) {
   for (let attempt = 0; attempt < 45; attempt += 1) {
     const status = await fetchJson(`/api/patient/reschedules/${encodeURIComponent(rescheduleId)}`);
@@ -1517,6 +1609,7 @@ async function waitForReschedule(rescheduleId) {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  void resumePendingReschedule();
   const dialog = document.getElementById('rescheduleDialog');
   if (!dialog) return;
   document.getElementById('confirmReschedule').addEventListener('click', confirmReschedule);

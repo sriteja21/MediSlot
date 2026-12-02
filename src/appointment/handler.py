@@ -13,16 +13,19 @@ the seat is released or handed to the waitlist. A failure after the commit can
 only leave a seat temporarily unsold, never sold twice.
 """
 
+import hashlib
 import json
 import logging
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
 import boto3
+from botocore.exceptions import ClientError
 
 from shared.refunds import calculate_refund, load_refund_policy
 from shared.database import database_transaction, execute_query
@@ -38,7 +41,16 @@ logger.setLevel(logging.INFO)
 OWNER_COLUMN = {"patient": "patient_id", "doctor": "doctor_id"}  # fixed map, safe in SQL
 CANCEL_STATUS = {"patient": "CANCELLED_BY_PATIENT", "doctor": "CANCELLED_BY_DOCTOR"}
 _RESCHEDULE_NAME_PATTERN = re.compile(r"[0-9a-f-]{36}-\d+(?:-[0-9a-f]{8})?")
+_IDEMPOTENCY_KEY_PATTERN = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _sfn = None
+IDEMPOTENCY_TABLE_NAME = os.environ.get("IDEMPOTENCY_TABLE", "").strip()
+_dynamodb = boto3.resource(
+    "dynamodb",
+    region_name=os.environ.get("AWS_REGION", "ap-south-1"),
+)
+_idempotency_table = (
+    _dynamodb.Table(IDEMPOTENCY_TABLE_NAME) if IDEMPOTENCY_TABLE_NAME else None
+)
 
 
 class Conflict(Exception):
@@ -229,15 +241,86 @@ def _valid_reschedule_name(name: str) -> bool:
     return bool(_RESCHEDULE_NAME_PATTERN.fullmatch(name))
 
 
-def start_reschedule(appointment_id: str, patient_id: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+def _start_reschedule_execution(
+    client: Any, name: str, execution_input: str,
+) -> tuple[int, dict[str, Any]]:
+    try:
+        client.start_execution(
+            stateMachineArn=os.environ["RESCHEDULE_STATE_MACHINE_ARN"],
+            name=name,
+            input=execution_input,
+        )
+    except client.exceptions.ExecutionAlreadyExists:
+        arn = os.environ["RESCHEDULE_STATE_MACHINE_ARN"].replace(
+            ":stateMachine:", ":execution:"
+        ) + f":{name}"
+        execution = client.describe_execution(executionArn=arn)
+        status = {"RUNNING": "PENDING"}.get(execution["status"], execution["status"])
+        result = {"reschedule_id": name, "status": status,
+                  "status_url": f"/patients/me/reschedules/{name}"}
+        if status == "FAILED":
+            result["message"] = (
+                "The new slot could not be confirmed; your original appointment is unchanged."
+            )
+        return 202, result
+    return 202, {
+        "reschedule_id": name,
+        "status": "PENDING",
+        "status_url": f"/patients/me/reschedules/{name}",
+    }
+
+
+def start_reschedule(
+    appointment_id: str,
+    patient_id: str,
+    body: dict[str, Any],
+    idempotency_key: str,
+) -> tuple[int, dict[str, Any]]:
     consultation_type_id = str(body.get("consultation_type_id") or "").strip()
     new_datetime = str(body.get("appointment_datetime") or "").strip()
     if not consultation_type_id or not new_datetime:
         return 400, {"message": "consultation_type_id and appointment_datetime are required."}
+    if not _IDEMPOTENCY_KEY_PATTERN.fullmatch(idempotency_key):
+        return 400, {"message": "A valid Idempotency-Key header is required."}
     try:
-        _utc(new_datetime)
+        normalized_datetime = _utc(new_datetime)
     except ValueError:
         return 400, {"message": "appointment_datetime must be ISO-8601."}
+
+    if not _idempotency_table:
+        logger.error("Reschedule idempotency table is not configured.")
+        return 503, {"message": "Rescheduling is temporarily unavailable."}
+
+    canonical_request = json.dumps(
+        {
+            "appointment_id": appointment_id,
+            "consultation_type_id": consultation_type_id,
+            "appointment_datetime": normalized_datetime.isoformat(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    request_hash = hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
+    scope_key = hashlib.sha256(
+        f"reschedule:{idempotency_key}".encode("utf-8")
+    ).hexdigest()
+    now = int(time.time())
+    key = {"user_id": patient_id, "scope_key": scope_key}
+    existing = _idempotency_table.get_item(
+        Key=key,
+        ConsistentRead=True,
+    ).get("Item")
+
+    if existing and int(existing.get("expires_at", 0)) > now:
+        if existing.get("request_hash") != request_hash:
+            return 409, {
+                "message": "This idempotency key was already used for a different reschedule request."
+            }
+        name = str(existing.get("execution_name") or "")
+        execution_input = str(existing.get("execution_input") or "")
+        if not _valid_reschedule_name(name) or not execution_input:
+            raise RuntimeError("The stored reschedule idempotency record is incomplete.")
+        return _start_reschedule_execution(_sfn_client(), name, execution_input)
 
     appt = _load_appointment(appointment_id, "patient", patient_id)
     if not appt:
@@ -261,17 +344,50 @@ def start_reschedule(appointment_id: str, patient_id: str, body: dict[str, Any])
     if body.get("fail_at"):
         saga_input["fail_at"] = str(body["fail_at"])  # honoured only when fault injection is on
     name = _new_reschedule_name(appointment_id, count + 1)
-    client = _sfn_client()
+    execution_input = json.dumps(saga_input)
+    idempotency_item = {
+        **key,
+        "request_hash": request_hash,
+        "execution_name": name,
+        "execution_input": execution_input,
+        "expires_at": now + 30 * 86400,
+        "updated_at": now,
+    }
     try:
-        client.start_execution(
-            stateMachineArn=os.environ["RESCHEDULE_STATE_MACHINE_ARN"],
-            name=name,
-            input=json.dumps(saga_input),
+        _idempotency_table.put_item(
+            Item=idempotency_item,
+            ConditionExpression="attribute_not_exists(user_id) OR expires_at <= :now",
+            ExpressionAttributeValues={":now": now},
         )
-    except client.exceptions.ExecutionAlreadyExists:
-        return 409, {"message": "A reschedule is already in progress."}
-    return 202, {"reschedule_id": name, "status": "PENDING",
-                 "status_url": f"/patients/me/reschedules/{name}"}
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        existing = _idempotency_table.get_item(
+            Key=key,
+            ConsistentRead=True,
+        ).get("Item")
+        if not existing or int(existing.get("expires_at", 0)) <= now:
+            raise RuntimeError("Could not read the existing reschedule idempotency record.")
+        if existing.get("request_hash") != request_hash:
+            return 409, {
+                "message": "This idempotency key was already used for a different reschedule request."
+            }
+        name = str(existing.get("execution_name") or "")
+        execution_input = str(existing.get("execution_input") or "")
+        if not _valid_reschedule_name(name) or not execution_input:
+            raise RuntimeError("The stored reschedule idempotency record is incomplete.")
+
+    client = _sfn_client()
+    return _start_reschedule_execution(client, name, execution_input)
+
+
+def _request_header(event: dict[str, Any], name: str) -> str:
+    headers = event.get("headers") or {}
+    target = name.lower()
+    return next(
+        (str(value).strip() for key, value in headers.items() if str(key).lower() == target),
+        "",
+    )
 
 
 def reschedule_status(name: str, patient_id: str) -> tuple[int, dict[str, Any]]:
@@ -335,7 +451,12 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
                 body = json.loads(event.get("body") or "{}")
             except json.JSONDecodeError:
                 return _response(400, {"message": "Request body must be valid JSON."})
-            return _response(*start_reschedule(appointment_id, actor_id, body if isinstance(body, dict) else {}))
+            return _response(*start_reschedule(
+                appointment_id,
+                actor_id,
+                body if isinstance(body, dict) else {},
+                _request_header(event, "Idempotency-Key"),
+            ))
         return _response(404, {"message": "Route not found."})
     except Conflict as exc:
         return _response(409, {"message": str(exc)})

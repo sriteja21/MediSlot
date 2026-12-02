@@ -384,6 +384,94 @@ def test_release_target_phase_metrics():
     ]
 
 
+def test_reschedule_reuses_execution_for_same_idempotency_key():
+    class IdempotencyTable:
+        def __init__(self):
+            self.item = None
+
+        def get_item(self, **_kwargs):
+            return {"Item": self.item} if self.item else {}
+
+        def put_item(self, **kwargs):
+            self.item = kwargs["Item"]
+
+    table = IdempotencyTable()
+    stepfunctions = mock.Mock()
+    stepfunctions.exceptions.ExecutionAlreadyExists = type("ExecutionAlreadyExists", (Exception,), {})
+    appointment_id = "123e4567-e89b-12d3-a456-426614174000"
+    appointment_row = {
+        "appointment_id": appointment_id,
+        "patient_id": "patient-1",
+        "consultation_type_id": "ct-1",
+        "appointment_datetime": appointment.datetime.now(appointment.timezone.utc)
+        + timedelta(days=10),
+        "appointment_status": "CONFIRMED",
+        "reschedule_count": 0,
+    }
+    request = {
+        "consultation_type_id": "ct-1",
+        "appointment_datetime": "2026-12-10T10:00:00Z",
+    }
+    with mock.patch.object(appointment, "_idempotency_table", table), \
+         mock.patch.object(appointment, "_load_appointment", return_value=appointment_row) as load, \
+         mock.patch.object(appointment, "_sfn_client", return_value=stepfunctions), \
+         mock.patch.dict(appointment.os.environ, {"RESCHEDULE_STATE_MACHINE_ARN": "arn:aws:states:region:account:stateMachine:reschedule"}):
+        first_status, first = appointment.start_reschedule(
+            appointment_id, "patient-1", request, "retry-key"
+        )
+        load.reset_mock()
+        second_status, second = appointment.start_reschedule(
+            appointment_id, "patient-1", request, "retry-key"
+        )
+
+    assert first_status == second_status == 202
+    assert first["reschedule_id"] == second["reschedule_id"]
+    assert stepfunctions.start_execution.call_count == 2
+    assert stepfunctions.start_execution.call_args_list[0].kwargs == \
+        stepfunctions.start_execution.call_args_list[1].kwargs
+    load.assert_not_called()
+
+
+def test_reschedule_rejects_reusing_idempotency_key_for_different_request():
+    table = mock.Mock()
+    table.get_item.return_value = {"Item": {
+        "expires_at": int(appointment.time.time()) + 3600,
+        "request_hash": "different-request",
+    }}
+    stepfunctions = mock.Mock()
+    with mock.patch.object(appointment, "_idempotency_table", table), \
+         mock.patch.object(appointment, "_sfn_client", return_value=stepfunctions):
+        status, body = appointment.start_reschedule(
+            "appt-1",
+            "patient-1",
+            {
+                "consultation_type_id": "ct-1",
+                "appointment_datetime": "2026-12-10T10:00:00Z",
+            },
+            "retry-key",
+        )
+
+    assert status == 409
+    assert "different reschedule request" in body["message"]
+    stepfunctions.start_execution.assert_not_called()
+
+
+def test_reschedule_requires_idempotency_key():
+    with mock.patch.object(appointment, "_idempotency_table", mock.Mock()):
+        status, body = appointment.start_reschedule(
+            "appt-1",
+            "patient-1",
+            {
+                "consultation_type_id": "ct-1",
+                "appointment_datetime": "2026-12-10T10:00:00Z",
+            },
+            "",
+        )
+
+    assert status == 400
+    assert "Idempotency-Key" in body["message"]
+
+
 def test_seat_handed_to_waitlist_counts_as_held():
     slot = {"slot_id": "ct#1", "doctor_id": "d1", "slot_sk": "1#ct"}
     with mock.patch.object(waitlist, "has_waiters", return_value=True), \

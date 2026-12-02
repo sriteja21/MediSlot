@@ -612,11 +612,16 @@ def _make_proxy(role: str, upstream: str, method_override: str | None, transform
             if transform:
                 body = transform(body)
         quoted = {key: quote(value, safe="") for key, value in path_values.items()}
+        extra_headers = {}
+        idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+        if idempotency_key:
+            extra_headers["Idempotency-Key"] = idempotency_key
         status, res = api_call(
             method,
             upstream.format(**quoted),
             json_body=body,
             params=request.args if request.method == "GET" else None,
+            extra_headers=extra_headers,
         )
         if status >= 500:
             # API Gateway's own 5xx bodies ("Internal server error", "Endpoint
