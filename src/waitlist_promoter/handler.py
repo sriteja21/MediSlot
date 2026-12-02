@@ -148,7 +148,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, list[dict[s
                 logger.warning("Waitlist promotion skipped because the slot was not found.")
         except Exception:
             logger.exception("Waitlist promotion failed.")
-            record_metric("WaitlistPromotionFailures")
+            emit_metric("WaitlistPromotionFailures")
             failures.append({"itemIdentifier": record.get("messageId", "")})
     logger.info(
         "Waitlist promotion batch completed.",
