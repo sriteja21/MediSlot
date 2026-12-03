@@ -350,6 +350,13 @@ Resources:
             Path: /auth/logout
             Method: POST
 
+        ChangePassword:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /auth/change-password
+            Method: POST
+
   # ==========================================================
   # AUTHORIZATION LAMBDA
   #

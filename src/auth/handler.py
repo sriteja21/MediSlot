@@ -824,26 +824,39 @@ def _subscribe_email_notifications(user_id: str, email: str) -> None:
     if not topic_arn:
         raise RuntimeError("SNS_NOTIFICATION_TOPIC_ARN is not configured.")
     sns = boto3.client("sns", region_name=os.environ.get("AWS_REGION", "ap-south-1"))
-    response = sns.subscribe(
-        TopicArn=topic_arn,
-        Protocol="email",
-        Endpoint=email,
-        Attributes={
-            "FilterPolicy": json.dumps({"user_id": [str(user_id)]}),
-            "FilterPolicyScope": "MessageAttributes",
-        },
-    )
-    subscription_arn = response.get("SubscriptionArn")
-    if subscription_arn and subscription_arn != "pending confirmation":
-        sns.set_subscription_attributes(
-            SubscriptionArn=subscription_arn,
-            AttributeName="FilterPolicy",
-            AttributeValue=json.dumps({"user_id": [str(user_id)]}),
+    filter_policy = json.dumps({"user_id": [str(user_id)]})
+
+    # A subscription without a filter policy receives every user's emails.
+    # Subscribe() refuses to change an existing subscription's attributes, so
+    # first find this email's confirmed subscriptions and enforce the filter.
+    existing = []
+    for page in sns.get_paginator("list_subscriptions_by_topic").paginate(TopicArn=topic_arn):
+        existing += [
+            sub["SubscriptionArn"] for sub in page.get("Subscriptions", [])
+            if sub.get("Protocol") == "email"
+            and str(sub.get("Endpoint", "")).lower() == email.lower()
+            and str(sub.get("SubscriptionArn", "")).startswith("arn:")
+        ]
+    if not existing:
+        response = sns.subscribe(
+            TopicArn=topic_arn,
+            Protocol="email",
+            Endpoint=email,
+            Attributes={"FilterPolicy": filter_policy, "FilterPolicyScope": "MessageAttributes"},
+            ReturnSubscriptionArn=True,
         )
+        arn = str(response.get("SubscriptionArn") or "")
+        existing = [arn] if arn.startswith("arn:") else []
+    for subscription_arn in existing:
         sns.set_subscription_attributes(
             SubscriptionArn=subscription_arn,
             AttributeName="FilterPolicyScope",
             AttributeValue="MessageAttributes",
+        )
+        sns.set_subscription_attributes(
+            SubscriptionArn=subscription_arn,
+            AttributeName="FilterPolicy",
+            AttributeValue=filter_policy,
         )
  
  
@@ -1403,6 +1416,47 @@ def logout_session(
     }
  
  
+def change_password(
+    event: dict[str, Any],
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    """Change the signed-in user's password after checking the current one."""
+
+    try:
+        claims = decode_access_token(get_bearer_token(event))
+    except (ValueError, jwt.InvalidTokenError):
+        return {"statusCode": 401, "body": {"message": "Please sign in again."}}
+
+    current = body.get("current_password")
+    if not isinstance(current, str) or not current:
+        raise ValueError("Enter your current password.")
+    new_password = validate_password(body.get("new_password"))
+    if new_password == current:
+        raise ValueError("The new password must be different from the current one.")
+
+    connection = get_database_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT password_hash FROM users WHERE user_id = %s AND is_active = 1 LIMIT 1",
+                (claims["sub"],),
+            )
+            row = cursor.fetchone()
+            stored = (row.get("password_hash") if isinstance(row, dict) else row[0]) if row else None
+            if not stored or not verify_password(current, stored):
+                return {"statusCode": 400, "body": {"message": "Your current password is not correct."}}
+            cursor.execute(
+                "UPDATE users SET password_hash = %s WHERE user_id = %s",
+                (hash_password(new_password), claims["sub"]),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    logger.info("Password changed. user_id=%s", claims["sub"])
+    return {"statusCode": 200, "body": {"message": "Your password has been changed."}}
+
+
 # ============================================================
 # ROUTER
 # ============================================================
@@ -1455,7 +1509,10 @@ def lambda_handler(
  
         elif method == "POST" and path == "/auth/logout":
             result = logout_session(event, body)
- 
+
+        elif method == "POST" and path == "/auth/change-password":
+            result = change_password(event, body)
+
         else:
             result = {
                 "statusCode": 404,

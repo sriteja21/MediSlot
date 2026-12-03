@@ -59,6 +59,9 @@
     </div>
   </form>
 
+  {% set password_endpoint = url_for('proxy:/api/patient/password') %}
+  {% include "_password_card.html" %}
+
   <section class="patient-danger-card">
     <div>
       <h2>Deactivate account</h2>

@@ -594,6 +594,9 @@ PROXY_ROUTES: list[tuple[str, list[str], str, str, str | None, Any]] = [
     ("/api/patient/reschedules/<reschedule_id>", ["GET"], "patient", "/patients/me/reschedules/{reschedule_id}", None, None),
     ("/api/patient/waitlists", ["GET", "POST", "DELETE"], "patient", "/patients/me/waitlists", None, None),
     ("/api/patient/waitlist-offers/<offer_id>/accept", ["POST"], "patient", "/patients/me/waitlist-offers/{offer_id}/accept", None, None),
+    # Account
+    ("/api/doctor/password", ["POST"], "doctor", "/auth/change-password", None, None),
+    ("/api/patient/password", ["POST"], "patient", "/auth/change-password", None, None),
 ]
 
 SAFE_PATH_VALUE = re.compile(r"[A-Za-z0-9._:#-]{1,128}")

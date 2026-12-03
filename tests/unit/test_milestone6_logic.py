@@ -103,28 +103,36 @@ def test_dispatcher_retries_temporary_failures():
 
 
 def test_auth_subscription_updates_filter_for_existing_subscription(monkeypatch):
+    # An older subscription without a filter would receive every user's emails.
     monkeypatch.setenv("SNS_NOTIFICATION_TOPIC_ARN", "arn:aws:sns:ap-south-1:123456789012:MediSlot")
+    sub = "arn:aws:sns:ap-south-1:123456789012:MediSlot:sub-1"
     client = mock.Mock()
-    client.subscribe.return_value = {"SubscriptionArn": "arn:aws:sns:ap-south-1:123456789012:MediSlot:sub-1"}
+    client.get_paginator.return_value.paginate.return_value = [{"Subscriptions": [
+        {"Protocol": "email", "Endpoint": "Patient@example.com", "SubscriptionArn": sub},
+        {"Protocol": "email", "Endpoint": "other@example.com", "SubscriptionArn": sub + "-other"},
+    ]}]
     with mock.patch.object(auth.boto3, "client", return_value=client):
         auth._subscribe_email_notifications("patient-1", "patient@example.com")
-    client.subscribe.assert_called_once()
+    client.subscribe.assert_not_called()
+    assert [call.kwargs for call in client.set_subscription_attributes.call_args_list] == [
+        {"SubscriptionArn": sub, "AttributeName": "FilterPolicyScope", "AttributeValue": "MessageAttributes"},
+        {"SubscriptionArn": sub, "AttributeName": "FilterPolicy",
+         "AttributeValue": json.dumps({"user_id": ["patient-1"]})},
+    ]
+
+
+def test_auth_subscription_creates_filtered_subscription_for_new_email(monkeypatch):
+    monkeypatch.setenv("SNS_NOTIFICATION_TOPIC_ARN", "arn:aws:sns:ap-south-1:123456789012:MediSlot")
+    client = mock.Mock()
+    client.get_paginator.return_value.paginate.return_value = [{"Subscriptions": []}]
+    client.subscribe.return_value = {"SubscriptionArn": "pending confirmation"}
+    with mock.patch.object(auth.boto3, "client", return_value=client):
+        auth._subscribe_email_notifications("patient-1", "patient@example.com")
     assert client.subscribe.call_args.kwargs["Attributes"] == {
         "FilterPolicy": json.dumps({"user_id": ["patient-1"]}),
         "FilterPolicyScope": "MessageAttributes",
     }
-    assert [call.kwargs for call in client.set_subscription_attributes.call_args_list] == [
-        {
-            "SubscriptionArn": "arn:aws:sns:ap-south-1:123456789012:MediSlot:sub-1",
-            "AttributeName": "FilterPolicy",
-            "AttributeValue": json.dumps({"user_id": ["patient-1"]}),
-        },
-        {
-            "SubscriptionArn": "arn:aws:sns:ap-south-1:123456789012:MediSlot:sub-1",
-            "AttributeName": "FilterPolicyScope",
-            "AttributeValue": "MessageAttributes",
-        },
-    ]
+    client.set_subscription_attributes.assert_not_called()
 
 
 def test_successful_login_synchronizes_notification_filter():
@@ -547,3 +555,33 @@ def test_released_seat_is_not_counted_as_held():
          mock.patch.object(waitlist, "record") as metric:
         waitlist.hand_over_freed_seat({"slot_id": "ct#1"})
     metric.assert_not_called()
+
+
+def _password_db(stored_hash):
+    cursor = mock.MagicMock()
+    cursor.fetchone.return_value = {"password_hash": stored_hash}
+    connection = mock.MagicMock()
+    connection.cursor.return_value.__enter__.return_value = cursor
+    return connection, cursor
+
+
+def test_change_password_checks_current_password_and_updates_hash():
+    connection, cursor = _password_db("stored-hash")
+    event = {"headers": {"Authorization": "Bearer token"}}
+    with mock.patch.object(auth, "decode_access_token", return_value={"sub": "u1"}),          mock.patch.object(auth, "get_database_connection", return_value=connection),          mock.patch.object(auth, "verify_password", side_effect=lambda pw, h: pw == "OldPassword1"),          mock.patch.object(auth, "hash_password", return_value="new-hash"):
+        wrong = auth.change_password(event, {"current_password": "Nope12345678", "new_password": "NewPassword2"})
+        assert wrong["statusCode"] == 400 and "current password" in wrong["body"]["message"]
+        connection.commit.assert_not_called()
+        ok = auth.change_password(event, {"current_password": "OldPassword1", "new_password": "NewPassword2"})
+    assert ok["statusCode"] == 200
+    assert cursor.execute.call_args.args[1] == ("new-hash", "u1")
+    connection.commit.assert_called_once()
+
+
+def test_change_password_rejects_weak_or_same_password():
+    with mock.patch.object(auth, "decode_access_token", return_value={"sub": "u1"}):
+        event = {"headers": {"Authorization": "Bearer token"}}
+        with pytest.raises(ValueError):
+            auth.change_password(event, {"current_password": "OldPassword1", "new_password": "short"})
+        with pytest.raises(ValueError):
+            auth.change_password(event, {"current_password": "OldPassword1", "new_password": "OldPassword1"})
