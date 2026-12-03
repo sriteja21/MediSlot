@@ -72,6 +72,50 @@ def test_appointments_route_is_registered():
     assert doctor.parse_route("/dev/doctors/me/appointments") == ("/doctors/me/appointments", None)
 
 
+def test_slot_close_route_decodes_slot_identifier():
+    assert doctor.parse_route("/dev/doctors/me/slots/ct1%231700000000") == (
+        "/doctors/me/slots/{id}",
+        "ct1#1700000000",
+    )
+
+
+def test_doctor_can_close_only_their_own_slot():
+    with mock.patch.object(
+        doctor,
+        "get_slot_by_id",
+        return_value={"slot_id": "ct1#1700000000", "doctor_id": "d1"},
+    ), mock.patch.object(
+        doctor,
+        "deactivate_slot_and_clear_waitlist",
+        return_value=(2, 1),
+    ) as close_slot:
+        response = doctor.deactivate_doctor_slot(
+            "d1",
+            "ct1#1700000000",
+            {"is_active": False},
+        )
+    body = json.loads(response["body"])
+    assert response["statusCode"] == 200
+    assert body["waitlist_entries_removed"] == 2
+    assert body["offers_removed"] == 1
+    close_slot.assert_called_once()
+
+
+def test_doctor_cannot_close_another_doctors_slot():
+    with mock.patch.object(
+        doctor,
+        "get_slot_by_id",
+        return_value={"slot_id": "ct1#1700000000", "doctor_id": "other"},
+    ), mock.patch.object(doctor, "deactivate_slot_and_clear_waitlist") as close_slot:
+        response = doctor.deactivate_doctor_slot(
+            "d1",
+            "ct1#1700000000",
+            {"is_active": False},
+        )
+    assert response["statusCode"] == 404
+    close_slot.assert_not_called()
+
+
 def _blackout_transaction(appointments):
     connection = mock.MagicMock()
     cursor = mock.MagicMock()
@@ -135,11 +179,20 @@ def test_confirmed_blackout_cancels_bookings_and_refunds_successful_payments():
         "payment_amount": Decimal("80.00"),
     }
     transaction, cursor = _blackout_transaction([paid_appointment, unpaid_appointment])
+    slots = [
+        {
+            "slot_id": f"ct1#{int(appointment['appointment_datetime'].timestamp())}",
+            "doctor_id": "d1",
+            "slot_sk": f"{int(appointment['appointment_datetime'].timestamp())}#ct1",
+        }
+        for appointment in (paid_appointment, unpaid_appointment)
+    ]
     with mock.patch.object(doctor, "execute_query", return_value=[{"timezone": "UTC"}]), \
          mock.patch.object(doctor, "ZoneInfo", return_value=timezone.utc), \
          mock.patch.object(doctor, "database_transaction", return_value=transaction), \
-         mock.patch.object(doctor, "get_slot_by_id", return_value={"slot_id": "ct1#1"}), \
-         mock.patch.object(doctor, "hand_over_freed_seat") as hand_over, \
+         mock.patch.object(doctor, "query_doctor_slots", return_value=slots), \
+         mock.patch.object(doctor, "deactivate_slot_and_clear_waitlist") as close_slot, \
+         mock.patch.object(doctor, "release_slot_seat") as release_seat, \
          mock.patch.object(doctor, "publish_appointment_notification") as notify, \
          mock.patch.object(doctor, "trigger_slot_materialisation"):
         response = doctor.create_blackout(
@@ -152,11 +205,13 @@ def test_confirmed_blackout_cancels_bookings_and_refunds_successful_payments():
     assert body["appointments_cancelled"] == 2
     assert body["refund_amount"] == 125.5
     assert body["seat_handover_failures"] == 0
+    assert body["waitlist_cleanup_failures"] == 0
     statements = [call.args[0] for call in cursor.execute.call_args_list]
     assert sum("UPDATE appointments" in statement for statement in statements) == 2
     assert sum("INSERT INTO refunds" in statement for statement in statements) == 1
     assert sum("INSERT INTO blackout_dates" in statement for statement in statements) == 1
-    assert hand_over.call_count == 2
+    assert close_slot.call_count == 2
+    assert release_seat.call_count == 2
     assert notify.call_count == 2
 
 

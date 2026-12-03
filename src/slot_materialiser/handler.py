@@ -85,6 +85,7 @@ def update_unbooked_slot(
     capacity: int | None = None,
     booked_count: int | None = None,
     held_count: int | None = None,
+    doctor_inactive: bool | None = None,
     end_time: str | None = None,
 ) -> bool:
     """Update a slot only if it has no booked seats."""
@@ -110,6 +111,9 @@ def update_unbooked_slot(
     if held_count is not None:
         expressions.append("held_count = :held_count")
         values[":held_count"] = held_count
+    if doctor_inactive is not None:
+        expressions.append("doctor_inactive = :doctor_inactive")
+        values[":doctor_inactive"] = doctor_inactive
     if end_time is not None:
         expressions.append("end_time = :end_time")
         values[":end_time"] = end_time
@@ -483,12 +487,18 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                             and booked_start < slot_end_utc
                             for booked_slot_id, booked_start, booked_end in booked_ranges
                         )
-                        is_blocked = is_blackout or booked_overlap
+                        existing_slot = existing_by_doctor[doc_id].get(slot_id)
+                        doctor_inactive = bool(
+                            existing_slot and existing_slot.get("doctor_inactive")
+                        )
+                        is_blocked = is_blackout or booked_overlap or doctor_inactive
                         inactive_reason = (
                             "BLACKOUT"
                             if is_blackout
                             else "BOOKED_OVERLAP"
                             if booked_overlap
+                            else "DOCTOR_CLOSED"
+                            if doctor_inactive
                             else "NONE"
                         )
                         expires_at = start_epoch + (7 * 86400)  # TTL: start_epoch + 7 days
@@ -510,6 +520,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                             "is_active": not is_blocked,
                             "is_blocked": is_blocked,
                             "inactive_reason": inactive_reason,
+                            "doctor_inactive": doctor_inactive,
                             "expires_at": expires_at,
                         }
                         desired_slots[slot_id] = item
@@ -557,6 +568,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 capacity=int(item["capacity"]),
                 booked_count=int(item["booked_count"]),
                 held_count=int(item["held_count"]),
+                doctor_inactive=bool(item["doctor_inactive"]),
                 end_time=str(item["end_time"]),
             ):
                 total_updated += 1

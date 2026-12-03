@@ -24,6 +24,7 @@ import uuid
 from datetime import date, datetime, time as time_type, timedelta, timezone
 from decimal import Decimal
 from typing import Any
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 import boto3
@@ -33,8 +34,14 @@ from botocore.config import Config
 from shared.database import database_transaction, execute_query, execute_write
 from shared.notifications import publish_appointment_notification
 from shared.photos import photo_url
-from shared.slots import get_slot_by_id, local_day_utc_bounds, query_doctor_slots, slot_id_for_datetime
-from shared.waitlist import hand_over_freed_seat
+from shared.slots import (
+    get_slot_by_id,
+    local_day_utc_bounds,
+    query_doctor_slots,
+    release_slot_seat,
+    slot_id_for_datetime,
+)
+from shared.waitlist import deactivate_slot_and_clear_waitlist
 from shared.observability import instrument
 
 # ============================================================
@@ -83,6 +90,7 @@ ROUTE_METHODS = {
     "/doctors/me/payments": {"GET"},
     "/doctors/me/refunds": {"GET"},
     "/doctors/me/appointments": {"GET"},
+    "/doctors/me/slots/{id}": {"PATCH"},
 }
 
 # AWS resource singletons
@@ -207,7 +215,7 @@ STATIC_ROUTES = {
     "photo-upload-url", "consultation-types", "availability", "blackouts",
     "dashboard", "payments", "refunds", "appointments",
 }
-RESOURCE_ROUTES = {"consultation-types", "availability", "blackouts"}
+RESOURCE_ROUTES = {"consultation-types", "availability", "blackouts", "slots"}
 
 
 def parse_route(raw_path: str) -> tuple[str, str | None]:
@@ -222,7 +230,7 @@ def parse_route(raw_path: str) -> tuple[str, str | None]:
     if len(segments) == 3 and section in STATIC_ROUTES:
         return (f"/doctors/me/{section}", None)
     if len(segments) == 4 and section in RESOURCE_ROUTES:
-        return (f"/doctors/me/{section}/{{id}}", segments[3])
+        return (f"/doctors/me/{section}/{{id}}", unquote(segments[3]))
     return (path, None)
 
 
@@ -1328,7 +1336,33 @@ def create_blackout(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
             },
         )
 
-    handover_failures = 0
+    waitlist_cleanup_failures = 0
+    blackout_slots: dict[str, dict[str, Any]] = {}
+    try:
+        blackout_slots = {
+            str(slot["slot_id"]): slot
+            for slot in query_doctor_slots(
+                doctor_id,
+                start_utc.replace(tzinfo=timezone.utc),
+                end_utc.replace(tzinfo=timezone.utc),
+            )
+        }
+    except Exception:
+        logger.exception("Could not load slots to close for blackout %s.", blackout_id)
+        waitlist_cleanup_failures += 1
+
+    for slot in blackout_slots.values():
+        try:
+            deactivate_slot_and_clear_waitlist(
+                slot,
+                reason="BLACKOUT",
+                manual=False,
+            )
+        except Exception:
+            logger.exception("Could not close slot %s for blackout %s.", slot["slot_id"], blackout_id)
+            waitlist_cleanup_failures += 1
+
+    seat_release_failures = 0
     for appointment in cancelled_appointments:
         appointment_start = appointment["appointment_datetime"]
         if appointment_start.tzinfo is None:
@@ -1338,19 +1372,19 @@ def create_blackout(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
                 str(appointment["consultation_type_id"]),
                 appointment_start,
             )
-            slot = get_slot_by_id(slot_id)
+            slot = blackout_slots.get(slot_id) or get_slot_by_id(slot_id)
             if slot:
-                hand_over_freed_seat(slot)
+                release_slot_seat(slot)
             else:
-                handover_failures += 1
+                seat_release_failures += 1
                 logger.warning(
                     "Slot for blackout-cancelled appointment %s is missing.",
                     appointment["appointment_id"],
                 )
         except Exception:
-            handover_failures += 1
+            seat_release_failures += 1
             logger.exception(
-                "Seat hand-over failed for blackout-cancelled appointment %s.",
+                "Seat release failed for blackout-cancelled appointment %s.",
                 appointment["appointment_id"],
             )
         try:
@@ -1381,9 +1415,29 @@ def create_blackout(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
         "reason": clean_reason,
         "appointments_cancelled": len(cancelled_appointments),
         "refund_amount": refund_total,
-        "seat_handover_failures": handover_failures,
+        "seat_handover_failures": seat_release_failures,
+        "waitlist_cleanup_failures": waitlist_cleanup_failures,
     }
     return format_response(201, created_blackout)
+
+
+def deactivate_doctor_slot(
+    doctor_id: str,
+    slot_id: str,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    if body.get("is_active") is not False:
+        raise ValueError("A doctor can close a slot by setting is_active to false.")
+    slot = get_slot_by_id(slot_id)
+    if not slot or str(slot.get("doctor_id")) != str(doctor_id):
+        return format_response(404, {"error": "Slot not found."})
+    entries_removed, offers_removed = deactivate_slot_and_clear_waitlist(slot)
+    return format_response(200, {
+        "message": "Slot closed to new bookings and its waitlist cleared.",
+        "slot_id": slot_id,
+        "waitlist_entries_removed": entries_removed,
+        "offers_removed": offers_removed,
+    })
 
 
 def delete_blackout(doctor_id: str, blackout_id: str) -> dict[str, Any]:
@@ -1805,6 +1859,11 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
             if not resource_id:
                 return format_response(400, {"error": "Blackout date ID is required in URL path."})
             return delete_blackout(doctor_id, resource_id)
+
+        elif route_pattern == "/doctors/me/slots/{id}":
+            if not resource_id:
+                return format_response(400, {"error": "Slot ID is required in URL path."})
+            return deactivate_doctor_slot(doctor_id, resource_id, body)
 
         elif route_pattern == "/doctors/me/dashboard":
             return get_dashboard(doctor_id)

@@ -31,8 +31,8 @@ from shared.refunds import calculate_refund, load_refund_policy
 from shared.database import database_transaction, execute_query
 from shared.notifications import publish_appointment_notification
 from shared.reschedule_rules import MAX_RESCHEDULES, RESCHEDULE_CUTOFF_HOURS
-from shared.waitlist import hand_over_freed_seat
-from shared.slots import get_slot_by_id, slot_id_for_datetime
+from shared.waitlist import deactivate_slot_and_clear_waitlist, hand_over_freed_seat
+from shared.slots import get_slot_by_id, release_slot_seat, slot_id_for_datetime
 from shared.observability import current_correlation_id, instrument, record
 
 logger = logging.getLogger(__name__)
@@ -168,19 +168,43 @@ def cancel_appointment(appointment_id: str, role: str, actor_id: str) -> tuple[i
     logger.info("Appointment cancellation saved.", extra={"status": status})
     record_cancellation(role, refund, bool(appt.get("payment_id")))
 
+    slot_closure_error = None
     try:
         slot = get_slot_by_id(slot_id_for_datetime(str(appt["consultation_type_id"]), start))
         if slot:
-            hand_over_freed_seat(slot)
-            logger.info("Cancelled appointment seat handed over.")
+            if role == "doctor":
+                cleanup_error = None
+                try:
+                    deactivate_slot_and_clear_waitlist(slot)
+                except Exception as exc:
+                    cleanup_error = exc
+                    logger.exception("Could not fully deactivate and clean up doctor-cancelled slot.")
+                    latest_slot = get_slot_by_id(str(slot["slot_id"]))
+                    if not latest_slot or latest_slot.get("is_active") is not False:
+                        raise
+                release_slot_seat(slot)
+                if cleanup_error:
+                    raise cleanup_error
+                logger.info("Doctor-cancelled slot deactivated and waitlist cleared.")
+            else:
+                hand_over_freed_seat(slot)
+                logger.info("Cancelled appointment seat handed over.")
         else:
             logger.warning("Slot for cancelled appointment %s is missing.", appointment_id)
-    except Exception:
+    except Exception as exc:
+        slot_closure_error = exc
         logger.exception("Seat hand-over failed for appointment %s.", appointment_id)
 
     who = "You" if role == "patient" else "Your doctor"
     _notify(appt, f"APPOINTMENT_{status}",
             f"{who} cancelled the appointment. Refund ledger amount: INR {refund['refund_amount']:.2f}.")
+    if role == "doctor" and slot_closure_error:
+        return 500, {
+            "message": (
+                "The appointment was cancelled, but the slot could not be fully closed "
+                "or its waitlist could not be cleared. Please retry closing the slot."
+            )
+        }
     logger.info("Appointment cancellation completed.", extra={"status": status})
     return 200, {
         "appointment_id": appointment_id,

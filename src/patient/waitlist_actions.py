@@ -66,6 +66,15 @@ def join_waitlist(patient_id: str, slot_id: str) -> tuple[int, dict[str, Any]]:
             return 200, {"message": "You are already on this waitlist.", "joined_at": joined_at}
         raise
 
+    current_slot = get_slot_by_key(str(slot["doctor_id"]), str(slot["slot_sk"]))
+    if not current_slot or current_slot.get("is_active") is False:
+        waitlist_table().delete_item(
+            Key={"slot_ref": slot_id, "patient_id": patient_id},
+            ConditionExpression="joined_at = :joined_at",
+            ExpressionAttributeValues={":joined_at": joined_at},
+        )
+        return 409, {"message": "This slot was closed and is no longer accepting waitlist entries."}
+
     try:
         count = len(query_all_items(
             waitlist_table(),
@@ -157,7 +166,7 @@ def accept_waitlist_offer(patient_id: str, offer_id: str) -> tuple[int, dict[str
         slot = get_slot_by_key(str(offer["doctor_id"]), str(offer["slot_sk"]))
     else:
         slot = get_slot_by_id(str(offer["slot_ref"]))
-    if not slot:
+    if not slot or slot.get("is_active") is False:
         return 409, {"message": "The offered slot is no longer available."}
 
     # Claim the offer first so the expiry sweeper and a double click cannot race us.
@@ -178,6 +187,13 @@ def accept_waitlist_offer(patient_id: str, offer_id: str) -> tuple[int, dict[str
         convert_held_seat_to_booked(slot)
     except Exception:
         logger.exception("Could not convert held seat for offer %s.", offer_id)
+        latest_slot = get_slot_by_key(str(offer["doctor_id"]), str(offer["slot_sk"])) \
+            if offer.get("doctor_id") and offer.get("slot_sk") else None
+        if not latest_slot or latest_slot.get("is_active") is False:
+            waitlist_offer_table().delete_item(
+                Key={"slot_ref": offer["slot_ref"], "patient_id": patient_id}
+            )
+            return 409, {"message": "The offered slot was closed and is no longer available."}
         _restore_offer(offer)
         return 409, {"message": "The offered seat is no longer available."}
 

@@ -384,6 +384,7 @@ Resources:
                 Effect: Allow
                 Action:
                   - dynamodb:Query
+                  - dynamodb:DeleteItem
                 Resource:
                   - Fn::ImportValue:
                       !Sub "MediSlot-WaitlistTableArn-${Environment}"
@@ -392,6 +393,19 @@ Resources:
                       - TableArn:
                           Fn::ImportValue:
                             !Sub "MediSlot-WaitlistTableArn-${Environment}"
+              - Sid: ClearWaitlistOffers
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:DeleteItem
+                Resource:
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
 
         # ----------------------------------------------------
         # EVENTBRIDGE AND STEP FUNCTIONS

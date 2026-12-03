@@ -19,6 +19,7 @@ from shared.slots import get_slot_by_id, get_slot_by_key, release_slot_seat
 from shared.config import get_ssm_parameter
 from shared.observability import instrument, record as emit_metric
 from shared.waitlist import (
+    clear_slot_waitlist,
     patient_contact,
     patient_holds_slot,
     publish_waitlist_email,
@@ -58,6 +59,11 @@ def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -
     slot_id = str(slot["slot_id"])
     if not seat_already_held:
         raise ValueError("Waitlist promoter requires an already-held seat.")
+    if slot.get("is_active") is False:
+        clear_slot_waitlist(slot)
+        if int(slot.get("held_count") or 0) > 0:
+            release_slot_seat(slot, held=True)
+        return None
     if int(slot.get("held_count") or 0) <= _live_offer_count(slot_id):
         return None
 
@@ -76,6 +82,13 @@ def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -
         if int(entry.get("expires_at") or 0) <= now or not contact or patient_holds_slot(patient_id, slot):
             waitlist_table().delete_item(Key=entry_key)
             continue
+        if slot.get("doctor_id") and slot.get("slot_sk"):
+            latest_slot = get_slot_by_key(str(slot["doctor_id"]), str(slot["slot_sk"]))
+            if not latest_slot or latest_slot.get("is_active") is False:
+                clear_slot_waitlist(slot)
+                if latest_slot and int(latest_slot.get("held_count") or 0) > 0:
+                    release_slot_seat(latest_slot, held=True)
+                return None
         expires_at = now + waitlist_hold_seconds()
         offer = {
             "slot_ref": slot_id,
@@ -104,6 +117,17 @@ def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -
                 raise
             waitlist_table().delete_item(Key=entry_key)
             continue
+
+        if slot.get("doctor_id") and slot.get("slot_sk"):
+            latest_slot = get_slot_by_key(str(slot["doctor_id"]), str(slot["slot_sk"]))
+            if not latest_slot or latest_slot.get("is_active") is False:
+                waitlist_offer_table().delete_item(
+                    Key={"slot_ref": slot_id, "patient_id": patient_id}
+                )
+                clear_slot_waitlist(slot)
+                if latest_slot and int(latest_slot.get("held_count") or 0) > 0:
+                    release_slot_seat(latest_slot, held=True)
+                return None
 
         waitlist_table().delete_item(Key=entry_key)
         expires_iso = datetime.fromtimestamp(expires_at, timezone.utc).isoformat()

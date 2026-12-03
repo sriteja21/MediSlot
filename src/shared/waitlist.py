@@ -17,7 +17,13 @@ from typing import Any
 import boto3
 from boto3.dynamodb.conditions import Key
 
-from shared.slots import convert_booked_seat_to_hold, release_slot_seat
+from shared.slots import (
+    convert_booked_seat_to_hold,
+    get_slot_by_key,
+    get_slots_table,
+    release_slot_seat,
+    slot_table_key,
+)
 from shared.database import execute_query
 from shared.notifications import publish_domain_event
 from shared.observability import record
@@ -55,6 +61,60 @@ def query_all_items(table: Any, **query_args: Any) -> list[dict[str, Any]]:
         query_args["ExclusiveStartKey"] = last_key
 
 
+def clear_slot_waitlist(slot: dict[str, Any]) -> tuple[int, int]:
+    """Delete every queued patient and offer associated with a slot."""
+    slot_id = str(slot["slot_id"])
+    entries = query_all_items(
+        waitlist_table(),
+        IndexName="lsi_queue",
+        KeyConditionExpression=Key("slot_ref").eq(slot_id),
+        ConsistentRead=True,
+    )
+    offers = query_all_items(
+        waitlist_offer_table(),
+        KeyConditionExpression=Key("slot_ref").eq(slot_id),
+        ConsistentRead=True,
+    )
+    for entry in entries:
+        waitlist_table().delete_item(
+            Key={"slot_ref": slot_id, "patient_id": str(entry["patient_id"])}
+        )
+    for offer in offers:
+        waitlist_offer_table().delete_item(
+            Key={"slot_ref": slot_id, "patient_id": str(offer["patient_id"])}
+        )
+    return len(entries), len(offers)
+
+
+def deactivate_slot_and_clear_waitlist(
+    slot: dict[str, Any],
+    *,
+    reason: str = "DOCTOR_CLOSED",
+    manual: bool = True,
+) -> tuple[int, int]:
+    """Stop booking a slot, clear held seats, and remove its waitlist data."""
+    values: dict[str, Any] = {
+        ":inactive": False,
+        ":blocked": True,
+        ":reason": reason,
+        ":zero": 0,
+    }
+    update = (
+        "SET is_active = :inactive, is_blocked = :blocked, "
+        "inactive_reason = :reason, held_count = :zero"
+    )
+    if manual:
+        update += ", doctor_inactive = :doctor_inactive"
+        values[":doctor_inactive"] = True
+    get_slots_table().update_item(
+        Key=slot_table_key(slot),
+        UpdateExpression=update,
+        ConditionExpression="attribute_exists(doctor_id)",
+        ExpressionAttributeValues=values,
+    )
+    return clear_slot_waitlist(slot)
+
+
 def patient_holds_slot(patient_id: str, slot: dict[str, Any]) -> bool:
     """True when the patient already has a live booking for this exact slot."""
     start = datetime.fromisoformat(str(slot["start_time"]).replace("Z", "+00:00")).astimezone(timezone.utc)
@@ -87,6 +147,14 @@ def hand_over_freed_seat(slot: dict[str, Any]) -> None:
     """
     slot_id = str(slot["slot_id"])
     try:
+        if slot.get("doctor_id") and slot.get("slot_sk"):
+            latest_slot = get_slot_by_key(str(slot["doctor_id"]), str(slot["slot_sk"]))
+            if latest_slot and latest_slot.get("is_active") is False:
+                release_slot_seat(latest_slot)
+                return
+        if slot.get("is_active") is False:
+            release_slot_seat(slot)
+            return
         if not has_waiters(slot_id):
             release_slot_seat(slot)
             return

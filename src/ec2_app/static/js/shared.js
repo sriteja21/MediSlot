@@ -435,7 +435,7 @@ window.MediSlotDoctorVisit = {
   async cancel(appointment) {
     const ok = await MediSlotDialog.confirm({
       title: 'Cancel this appointment?',
-      message: `${appointment.patient_name || 'The patient'} is notified and gets a full refund. The seat opens for others.`,
+      message: `${appointment.patient_name || 'The patient'} is notified and gets a full refund. This time slot will close to new bookings and its waitlist will be removed; other existing appointments remain.`,
       confirmLabel: 'Cancel appointment',
       cancelLabel: 'Keep it',
       tone: 'danger',

@@ -564,6 +564,12 @@ Resources:
             RestApiId: !Ref MediSlotApi
             Path: /doctors/me/blackouts/{id}
             Method: DELETE
+        DoctorSlotPatch:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /doctors/me/slots/{id}
+            Method: PATCH
         DoctorDashboardGet:
           Type: Api
           Properties:

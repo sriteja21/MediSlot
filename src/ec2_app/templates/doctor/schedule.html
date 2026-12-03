@@ -278,6 +278,7 @@
       BLACKOUT: 'Day off',
       BOOKED_OVERLAP: 'Overlaps a booking',
       AVAILABILITY_CHANGED: 'No longer in weekly hours',
+      DOCTOR_CLOSED: 'Closed by doctor',
     }[String(slot.inactive_reason || '').toUpperCase()] || 'Closed';
 
     const typeName = typeNames.get(String(slot.consultation_type_id)) || 'Consultation';
@@ -289,13 +290,16 @@
         </div>`).join('');
 
     const pct = Math.min(100, Math.round(((booked + held) / capacity) * 100));
+    const closeButton = !started && (state !== 'closed' || slot.doctor_inactive)
+      ? `<button type="button" class="btn btn-secondary btn-sm" data-close-slot="${esc(slot.slot_id)}">${slot.doctor_inactive ? 'Clear waitlist' : 'Keep inactive'}</button>`
+      : '';
     row.innerHTML = `
       <div class="agenda-time">${esc(MediSlotTime.formatScheduleTime(slot.start_time, DOCTOR_TIMEZONE))}
         <small>to ${esc(MediSlotTime.formatScheduleTime(slot.end_time, DOCTOR_TIMEZONE))}</small>
       </div>
       <div>
         <div class="agenda-type">${esc(typeName)}</div>
-        ${state === 'closed'
+        ${state === 'closed' && !visits.length
           ? `<div class="agenda-empty">${esc(closedReason)}</div>`
           : visits.length
             ? `<div class="agenda-patients">${patientsHtml}</div>`
@@ -305,9 +309,39 @@
         ${state === 'closed' ? '<span class="badge badge-blocked">Closed</span>' : `
           <div class="capacity-meter${pct >= 100 ? ' is-full' : ''}" aria-hidden="true"><span style="width:${pct}%"></span></div>
           <span class="capacity-text">${booked} of ${capacity} booked${held ? ` · ${held} held` : ''}</span>`}
+        ${closeButton}
       </div>`;
 
     bindVisitRows(row, visits);
+    row.querySelector('[data-close-slot]')?.addEventListener('click', async event => {
+      event.stopPropagation();
+      const button = event.currentTarget;
+      if (!slot.doctor_inactive) {
+        const confirmed = await MediSlotDialog.confirm({
+          title: 'Keep this slot inactive?',
+          message: 'New bookings will stop, and all waitlist entries and offers for this slot will be removed. Existing appointments will remain.',
+          confirmLabel: 'Keep inactive',
+          cancelLabel: 'Go back',
+          tone: 'danger',
+        });
+        if (!confirmed) return;
+      }
+      button.disabled = true;
+      try {
+        const response = await fetch(`/api/doctor/slots/${encodeURIComponent(slot.slot_id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_active: false }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || data.message || 'Could not close this slot.');
+        showAlert(data.message || 'Slot closed and waitlist cleared.');
+        loadSchedule();
+      } catch (error) {
+        button.disabled = false;
+        showAlert(error.message || 'Could not close this slot.', 'danger');
+      }
+    });
     return row;
   }
 

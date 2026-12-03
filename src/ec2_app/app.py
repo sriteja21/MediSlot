@@ -575,6 +575,7 @@ PROXY_ROUTES: list[tuple[str, list[str], str, str, str | None, Any]] = [
     ("/api/doctor/consultation-types", ["GET"], "doctor", "/doctors/me/consultation-types", None, None),
     ("/api/doctor/availability", ["GET"], "doctor", "/doctors/me/availability", None, None),
     ("/api/doctor/blackouts", ["GET"], "doctor", "/doctors/me/blackouts", None, None),
+    ("/api/doctor/slots/<slot_id>", ["PATCH"], "doctor", "/doctors/me/slots/{slot_id}", "PATCH", None),
     ("/api/doctor/dashboard", ["GET"], "doctor", "/doctors/me/dashboard", None, None),
     ("/api/doctor/payments", ["GET"], "doctor", "/doctors/me/payments", None, None),
     ("/api/doctor/refunds", ["GET"], "doctor", "/doctors/me/refunds", None, None),

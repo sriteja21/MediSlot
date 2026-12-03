@@ -308,7 +308,7 @@ def convert_booked_seat_to_hold(
 
 
 def convert_held_seat_to_booked(slot: dict[str, Any], *, table: Any = None) -> None:
-    """Compensate a failed cancellation by restoring its seat reservation."""
+    """Convert an active held seat into a booking."""
     slot_table = table if table is not None else get_slots_table()
     slot_table.update_item(
         Key=slot_table_key(slot),
@@ -316,10 +316,11 @@ def convert_held_seat_to_booked(slot: dict[str, Any], *, table: Any = None) -> N
             "SET booked_count = if_not_exists(booked_count, :zero) + :one "
             "ADD held_count :negative_one"
         ),
-        ConditionExpression="held_count > :zero",
+        ConditionExpression="held_count > :zero AND is_active = :active",
         ExpressionAttributeValues={
             ":zero": 0,
             ":one": 1,
             ":negative_one": -1,
+            ":active": True,
         },
     )

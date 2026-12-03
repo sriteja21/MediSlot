@@ -25,6 +25,7 @@ promoter = _load("promoter_handler", "waitlist_promoter/handler.py")
 appointment = _load("appointment_handler", "appointment/handler.py")
 reminder = _load("reminder_handler", "reminder/handler.py")
 patient_waitlist = _load("patient_waitlist_actions", "patient/waitlist_actions.py")
+slot_materialiser = _load("slot_materialiser_handler", "slot_materialiser/handler.py")
 with mock.patch.dict(sys.modules, {"bcrypt": mock.MagicMock(), "jwt": mock.MagicMock()}):
     auth = _load("auth_handler", "auth/handler.py")
 import shared.slots as slots  # noqa: E402
@@ -140,6 +141,8 @@ def test_successful_login_synchronizes_notification_filter():
 def test_waitlist_limit_query_failure_removes_created_entry():
     full_slot = {
         "slot_id": "ct#1",
+        "doctor_id": "d1",
+        "slot_sk": "1#ct",
         "consultation_type_id": "ct",
         "start_time": "2026-12-01T10:00:00Z",
         "expires_at": 1,
@@ -148,6 +151,7 @@ def test_waitlist_limit_query_failure_removes_created_entry():
     with mock.patch.object(patient_waitlist, "get_slot_by_id", return_value=full_slot), \
          mock.patch.object(patient_waitlist, "slot_availability_state", return_value="full"), \
          mock.patch.object(patient_waitlist, "patient_holds_slot", return_value=False), \
+         mock.patch.object(patient_waitlist, "get_slot_by_key", return_value=full_slot), \
          mock.patch.object(patient_waitlist, "waitlist_table", return_value=table), \
          mock.patch.object(patient_waitlist, "query_all_items", side_effect=RuntimeError("query failed")), \
          mock.patch.object(patient_waitlist, "publish_waitlist_email"):
@@ -156,6 +160,60 @@ def test_waitlist_limit_query_failure_removes_created_entry():
     table.put_item.assert_called_once()
     table.delete_item.assert_called_once()
     assert table.delete_item.call_args.kwargs["Key"] == {"slot_ref": "ct#1", "patient_id": "p1"}
+
+
+def test_closing_slot_clears_waitlist_entries_and_offers():
+    slot = {"slot_id": "ct#1", "doctor_id": "d1", "slot_sk": "1#ct"}
+    entries_table = mock.Mock()
+    entries_table.query.return_value = {"Items": [{"patient_id": "p1"}]}
+    offers_table = mock.Mock()
+    offers_table.query.return_value = {"Items": [{"patient_id": "p2"}]}
+    slots_table = mock.Mock()
+    with mock.patch.object(waitlist, "get_slots_table", return_value=slots_table), \
+         mock.patch.object(waitlist, "waitlist_table", return_value=entries_table), \
+         mock.patch.object(waitlist, "waitlist_offer_table", return_value=offers_table):
+        counts = waitlist.deactivate_slot_and_clear_waitlist(slot)
+
+    assert counts == (1, 1)
+    slots_table.update_item.assert_called_once()
+    assert slots_table.update_item.call_args.kwargs["ExpressionAttributeValues"][":doctor_inactive"] is True
+    entries_table.delete_item.assert_called_once_with(
+        Key={"slot_ref": "ct#1", "patient_id": "p1"}
+    )
+    offers_table.delete_item.assert_called_once_with(
+        Key={"slot_ref": "ct#1", "patient_id": "p2"}
+    )
+
+
+def test_closed_slot_does_not_hand_cancelled_seat_to_waitlist():
+    slot = {
+        "slot_id": "ct#1",
+        "doctor_id": "d1",
+        "slot_sk": "1#ct",
+        "is_active": True,
+    }
+    with mock.patch.object(
+        waitlist,
+        "get_slot_by_key",
+        return_value={**slot, "is_active": False},
+    ), mock.patch.object(waitlist, "release_slot_seat") as release, \
+         mock.patch.object(waitlist, "has_waiters") as has_waiters:
+        waitlist.hand_over_freed_seat(slot)
+    release.assert_called_once_with({**slot, "is_active": False})
+    has_waiters.assert_not_called()
+
+
+def test_materialiser_persists_manual_slot_closure():
+    with mock.patch.object(slot_materialiser, "slots_table") as slots_table:
+        result = slot_materialiser.update_unbooked_slot(
+            {"doctor_id": "d1", "slot_id": "ct#1", "slot_sk": "1#ct"},
+            is_active=False,
+            is_blocked=True,
+            inactive_reason="DOCTOR_CLOSED",
+            doctor_inactive=True,
+        )
+    assert result is True
+    assert slots_table.update_item.call_args.kwargs["ExpressionAttributeValues"][":doctor_inactive"] is True
 
 
 def test_reschedule_steps_receive_validate_context():
@@ -299,6 +357,7 @@ def test_hand_over_releases_when_nobody_waits():
 
 def test_hand_over_never_strands_a_hold_when_publish_fails():
     with mock.patch.object(waitlist, "has_waiters", return_value=True), \
+         mock.patch.object(waitlist, "get_slot_by_key", return_value={"is_active": True}), \
          mock.patch.object(waitlist, "convert_booked_seat_to_hold"), \
          mock.patch.object(waitlist, "publish_domain_event", side_effect=RuntimeError("down")), \
          mock.patch.object(waitlist, "release_slot_seat") as release:
@@ -534,6 +593,7 @@ def test_reschedule_requires_idempotency_key():
 def test_seat_handed_to_waitlist_counts_as_held():
     slot = {"slot_id": "ct#1", "doctor_id": "d1", "slot_sk": "1#ct"}
     with mock.patch.object(waitlist, "has_waiters", return_value=True), \
+         mock.patch.object(waitlist, "get_slot_by_key", return_value={"is_active": True}), \
          mock.patch.object(waitlist, "convert_booked_seat_to_hold"), \
          mock.patch.object(waitlist, "publish_domain_event"), \
          mock.patch.object(waitlist, "record") as metric:
