@@ -79,7 +79,7 @@ def join_waitlist(patient_id: str, slot_id: str) -> tuple[int, dict[str, Any]]:
         count = len(query_all_items(
             waitlist_table(),
             IndexName="gsi_patient",
-            KeyConditionExpression=Key("patient_id").eq(patient_id) & Key("slot_start").gt(""),
+            KeyConditionExpression=Key("patient_id").eq(patient_id),
         ))
     except Exception:
         logger.exception("Could not verify waitlist limit after creating entry; removing the entry.")

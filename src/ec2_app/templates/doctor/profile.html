@@ -85,6 +85,9 @@
         <div id="patientPreview" class="profile-preview"></div>
       </section>
     </div>
+
+    {% set password_endpoint = url_for('proxy:/api/doctor/password') %}
+    {% include "_password_card.html" %}
   </main>
 </div>
 {% endblock %}

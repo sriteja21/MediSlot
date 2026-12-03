@@ -417,6 +417,112 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 /* ==========================================================================
+   Password fields: a Show/Hide button on every password input, and the
+   "Change password" card on both profile pages.
+   ========================================================================== */
+document.addEventListener('DOMContentLoaded', () => {
+  document.querySelectorAll('input[type="password"]').forEach(input => {
+    const wrap = document.createElement('div');
+    wrap.className = 'password-field';
+    input.before(wrap);
+    wrap.appendChild(input);
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'password-toggle';
+    toggle.textContent = 'Show';
+    toggle.setAttribute('aria-label', 'Show password');
+    toggle.setAttribute('aria-pressed', 'false');
+    toggle.addEventListener('click', () => {
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      toggle.textContent = show ? 'Hide' : 'Show';
+      toggle.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+      toggle.setAttribute('aria-pressed', String(show));
+      input.focus();
+    });
+    wrap.appendChild(toggle);
+  });
+
+  const form = document.querySelector('[data-password-form]');
+  if (!form) return;
+  const card = form.closest('.password-card');
+  const openButton = card.querySelector('[data-password-open]');
+  const submit = form.querySelector('button[type="submit"]');
+
+  const reset = () => {
+    form.reset();
+    form.querySelectorAll('.password-field input').forEach(input => { input.type = 'password'; });
+    form.querySelectorAll('.password-toggle').forEach(toggle => {
+      toggle.textContent = 'Show';
+      toggle.setAttribute('aria-pressed', 'false');
+    });
+    const box = form.querySelector('[data-form-error]');
+    if (box) box.hidden = true;
+  };
+  const showError = (message, field) => {
+    const box = MediSlotForms._errorBox(form);
+    box.textContent = message;
+    box.hidden = false;
+    if (field) { field.classList.add('is-invalid'); field.focus(); }
+  };
+
+  openButton.addEventListener('click', () => {
+    document.getElementById('passwordAlert').hidden = true;
+    form.hidden = false;
+    openButton.hidden = true;
+    form.querySelector('#currentPassword').focus();
+  });
+  form.querySelector('[data-password-cancel]').addEventListener('click', () => {
+    reset();
+    form.hidden = true;
+    openButton.hidden = false;
+  });
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const current = form.current_password.value;
+    const next = form.new_password.value;
+    if (!/[A-Za-z]/.test(next) || !/\d/.test(next)) {
+      showError('New password must contain a letter and a number.', form.new_password);
+      return;
+    }
+    if (next !== form.confirm_password.value) {
+      showError('The new passwords do not match.', form.confirm_password);
+      return;
+    }
+    if (next === current) {
+      showError('The new password must be different from the current one.', form.new_password);
+      return;
+    }
+    submit.disabled = true;
+    submit.textContent = 'Updating…';
+    try {
+      const response = await fetch(form.dataset.endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current_password: current, new_password: next }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const wrongCurrent = /current password/i.test(data.message || '');
+        showError(data.message || 'Your password could not be changed. Please try again.',
+          wrongCurrent ? form.current_password : null);
+        return;
+      }
+      reset();
+      form.hidden = true;
+      openButton.hidden = false;
+      MediSlotPageAlert.show('passwordAlert', data.message || 'Your password has been changed.');
+    } catch (error) {
+      showError('MediSlot could not be reached. Please try again.');
+    } finally {
+      submit.disabled = false;
+      submit.textContent = 'Update password';
+    }
+  });
+});
+
+/* ==========================================================================
    Doctor appointment details and actions, shared by Overview, Schedule and
    Appointments so a visit looks and behaves the same everywhere.
    appointment: { id, slot_start_utc, status, patient_name, patient_phone,

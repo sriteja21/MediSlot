@@ -3051,3 +3051,47 @@ button.visit-item.selected {
     display: none;
   }
 }
+
+/* --------------------------------------------------------------------------
+   Password fields: Show/Hide toggle and the Change password card
+   -------------------------------------------------------------------------- */
+.password-field {
+  position: relative;
+}
+
+.password-field > input {
+  padding-right: 4.25rem;
+}
+
+.password-toggle {
+  position: absolute;
+  top: 50%;
+  right: 0.4rem;
+  transform: translateY(-50%);
+  padding: 0.25rem 0.55rem;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--primary);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.password-toggle:hover {
+  background: var(--surface-2);
+}
+
+.password-toggle:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--primary-ring);
+}
+
+.password-card {
+  margin-top: 1.25rem;
+}
+
+.password-card form {
+  margin-top: 0.75rem;
+}
