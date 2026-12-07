@@ -4,7 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import pytest
@@ -347,30 +347,76 @@ def test_fault_injection_only_when_enabled(monkeypatch):
 
 
 def test_duplicate_seat_freed_event_creates_no_second_offer():
-    slot = {"slot_id": "ct#1", "held_count": 1}
+    slot = {
+        "slot_id": "ct#1",
+        "held_count": 1,
+        "start_time": "2099-12-04T10:00:00Z",
+    }
     with mock.patch.object(promoter, "_live_offer_count", return_value=1), \
          mock.patch.object(promoter, "query_all_items") as queue:
         assert promoter.promote_waitlist(slot, seat_already_held=True) is None
     queue.assert_not_called()
 
 
+def test_waitlist_offer_requires_more_than_two_hours_lead_time():
+    now = datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc)
+    assert waitlist.slot_allows_waitlist_offer(
+        {"start_time": "2026-12-04T12:00:01Z"}, now=now
+    )
+    assert not waitlist.slot_allows_waitlist_offer(
+        {"start_time": "2026-12-04T12:00:00Z"}, now=now
+    )
+    assert not waitlist.slot_allows_waitlist_offer(
+        {"start_time": "2026-12-04T11:59:59Z"}, now=now
+    )
+
+
+def test_hand_over_releases_seat_without_waitlist_offer_within_two_hours():
+    slot = {"slot_id": "ct#1", "start_time": "2026-12-04T11:59:59Z"}
+    with mock.patch.object(waitlist, "slot_allows_waitlist_offer", return_value=False), \
+         mock.patch.object(waitlist, "release_slot_seat") as release, \
+         mock.patch.object(waitlist, "has_waiters") as has_waiters, \
+         mock.patch.object(waitlist, "convert_booked_seat_to_hold") as hold:
+        waitlist.hand_over_freed_seat(slot)
+    release.assert_called_once_with(slot)
+    has_waiters.assert_not_called()
+    hold.assert_not_called()
+
+
+def test_promoter_releases_held_seat_without_offer_within_two_hours():
+    slot = {"slot_id": "ct#1", "held_count": 1, "start_time": "2026-12-04T11:59:59Z"}
+    with mock.patch.object(promoter, "slot_allows_waitlist_offer", return_value=False), \
+         mock.patch.object(promoter, "release_slot_seat") as release, \
+         mock.patch.object(promoter, "_live_offer_count") as live_offer_count:
+        assert promoter.promote_waitlist(slot, seat_already_held=True) is None
+    release.assert_called_once_with(slot, held=True)
+    live_offer_count.assert_not_called()
+
+
 def test_hand_over_releases_when_nobody_waits():
+    slot = {"slot_id": "ct#1", "start_time": "2099-12-04T10:00:00Z"}
     with mock.patch.object(waitlist, "has_waiters", return_value=False), \
          mock.patch.object(waitlist, "release_slot_seat") as release, \
          mock.patch.object(waitlist, "convert_booked_seat_to_hold") as hold:
-        waitlist.hand_over_freed_seat({"slot_id": "ct#1"})
+        waitlist.hand_over_freed_seat(slot)
     release.assert_called_once()
     hold.assert_not_called()
 
 
 def test_hand_over_never_strands_a_hold_when_publish_fails():
+    slot = {
+        "slot_id": "ct#1",
+        "doctor_id": "d1",
+        "slot_sk": "1#ct",
+        "start_time": "2099-12-04T10:00:00Z",
+    }
     with mock.patch.object(waitlist, "has_waiters", return_value=True), \
          mock.patch.object(waitlist, "get_slot_by_key", return_value={"is_active": True}), \
          mock.patch.object(waitlist, "convert_booked_seat_to_hold"), \
          mock.patch.object(waitlist, "publish_domain_event", side_effect=RuntimeError("down")), \
          mock.patch.object(waitlist, "release_slot_seat") as release:
-        waitlist.hand_over_freed_seat({"slot_id": "ct#1", "doctor_id": "d1", "slot_sk": "1#ct"})
-    release.assert_called_once_with({"slot_id": "ct#1", "doctor_id": "d1", "slot_sk": "1#ct"}, held=True)
+        waitlist.hand_over_freed_seat(slot)
+    release.assert_called_once_with(slot, held=True)
 
 
 def test_patient_cannot_wait_for_a_slot_they_booked():
@@ -465,7 +511,7 @@ def test_waitlist_offer_acceptance_allows_fewer_than_three_active_appointments()
 
 
 def test_promoter_skips_a_waiter_who_already_holds_the_slot():
-    slot = {"slot_id": "ct#1", "start_time": "2026-12-04T05:30:00Z", "consultation_type_id": "ct", "held_count": 1}
+    slot = {"slot_id": "ct#1", "start_time": "2099-12-04T10:00:00Z", "consultation_type_id": "ct", "held_count": 1}
     queue = [{"patient_id": "p1", "expires_at": 9999999999}]
     with mock.patch.object(promoter, "_live_offer_count", return_value=0), \
          mock.patch.object(promoter, "query_all_items", return_value=queue), \
@@ -599,7 +645,12 @@ def test_reschedule_requires_idempotency_key():
 
 
 def test_seat_handed_to_waitlist_counts_as_held():
-    slot = {"slot_id": "ct#1", "doctor_id": "d1", "slot_sk": "1#ct"}
+    slot = {
+        "slot_id": "ct#1",
+        "doctor_id": "d1",
+        "slot_sk": "1#ct",
+        "start_time": "2099-12-04T10:00:00Z",
+    }
     with mock.patch.object(waitlist, "has_waiters", return_value=True), \
          mock.patch.object(waitlist, "get_slot_by_key", return_value={"is_active": True}), \
          mock.patch.object(waitlist, "convert_booked_seat_to_hold"), \
@@ -610,10 +661,11 @@ def test_seat_handed_to_waitlist_counts_as_held():
 
 
 def test_released_seat_is_not_counted_as_held():
+    slot = {"slot_id": "ct#1", "start_time": "2099-12-04T10:00:00Z"}
     with mock.patch.object(waitlist, "has_waiters", return_value=False), \
          mock.patch.object(waitlist, "release_slot_seat"), \
          mock.patch.object(waitlist, "record") as metric:
-        waitlist.hand_over_freed_seat({"slot_id": "ct#1"})
+        waitlist.hand_over_freed_seat(slot)
     metric.assert_not_called()
 
 

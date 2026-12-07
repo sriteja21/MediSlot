@@ -11,7 +11,7 @@ Everything owned by a single Lambda lives with that Lambda.
 
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import boto3
@@ -30,6 +30,7 @@ from shared.observability import record
 
 logger = logging.getLogger(__name__)
 _dynamodb = None
+WAITLIST_OFFER_MINIMUM_LEAD_TIME = timedelta(hours=2)
 
 
 def _table(environment_name: str) -> Any:
@@ -115,6 +116,23 @@ def deactivate_slot_and_clear_waitlist(
     return clear_slot_waitlist(slot)
 
 
+def slot_allows_waitlist_offer(
+    slot: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Only allow waitlist offers when the slot starts more than two hours away."""
+    starts_at = datetime.fromisoformat(str(slot["start_time"]).replace("Z", "+00:00"))
+    if starts_at.tzinfo is None:
+        starts_at = starts_at.replace(tzinfo=timezone.utc)
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    return starts_at.astimezone(timezone.utc) - current_time.astimezone(timezone.utc) > (
+        WAITLIST_OFFER_MINIMUM_LEAD_TIME
+    )
+
+
 def patient_holds_slot(patient_id: str, slot: dict[str, Any]) -> bool:
     """True when the patient already has a live booking for this exact slot."""
     start = datetime.fromisoformat(str(slot["start_time"]).replace("Z", "+00:00")).astimezone(timezone.utc)
@@ -153,6 +171,9 @@ def hand_over_freed_seat(slot: dict[str, Any]) -> None:
                 release_slot_seat(latest_slot)
                 return
         if slot.get("is_active") is False:
+            release_slot_seat(slot)
+            return
+        if not slot_allows_waitlist_offer(slot):
             release_slot_seat(slot)
             return
         if not has_waiters(slot_id):

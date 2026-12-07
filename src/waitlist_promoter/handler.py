@@ -24,6 +24,7 @@ from shared.waitlist import (
     patient_holds_slot,
     publish_waitlist_email,
     query_all_items,
+    slot_allows_waitlist_offer,
     waitlist_offer_table,
     waitlist_table,
 )
@@ -61,6 +62,10 @@ def promote_waitlist(slot: dict[str, Any], *, seat_already_held: bool = False) -
         raise ValueError("Waitlist promoter requires an already-held seat.")
     if slot.get("is_active") is False:
         clear_slot_waitlist(slot)
+        if int(slot.get("held_count") or 0) > 0:
+            release_slot_seat(slot, held=True)
+        return None
+    if not slot_allows_waitlist_offer(slot):
         if int(slot.get("held_count") or 0) > 0:
             release_slot_seat(slot, held=True)
         return None
