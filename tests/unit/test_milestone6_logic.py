@@ -358,21 +358,21 @@ def test_duplicate_seat_freed_event_creates_no_second_offer():
     queue.assert_not_called()
 
 
-def test_waitlist_offer_requires_more_than_two_hours_lead_time():
+def test_waitlist_offer_requires_more_than_one_hour_lead_time():
     now = datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc)
     assert waitlist.slot_allows_waitlist_offer(
-        {"start_time": "2026-12-04T12:00:01Z"}, now=now
+        {"start_time": "2026-12-04T11:00:01Z"}, now=now
     )
     assert not waitlist.slot_allows_waitlist_offer(
-        {"start_time": "2026-12-04T12:00:00Z"}, now=now
+        {"start_time": "2026-12-04T11:00:00Z"}, now=now
     )
     assert not waitlist.slot_allows_waitlist_offer(
-        {"start_time": "2026-12-04T11:59:59Z"}, now=now
+        {"start_time": "2026-12-04T10:59:59Z"}, now=now
     )
 
 
-def test_hand_over_releases_seat_without_waitlist_offer_within_two_hours():
-    slot = {"slot_id": "ct#1", "start_time": "2026-12-04T11:59:59Z"}
+def test_hand_over_releases_seat_without_waitlist_offer_within_one_hour():
+    slot = {"slot_id": "ct#1", "start_time": "2026-12-04T10:59:59Z"}
     with mock.patch.object(waitlist, "slot_allows_waitlist_offer", return_value=False), \
          mock.patch.object(waitlist, "release_slot_seat") as release, \
          mock.patch.object(waitlist, "has_waiters") as has_waiters, \
@@ -383,8 +383,8 @@ def test_hand_over_releases_seat_without_waitlist_offer_within_two_hours():
     hold.assert_not_called()
 
 
-def test_promoter_releases_held_seat_without_offer_within_two_hours():
-    slot = {"slot_id": "ct#1", "held_count": 1, "start_time": "2026-12-04T11:59:59Z"}
+def test_promoter_releases_held_seat_without_offer_within_one_hour():
+    slot = {"slot_id": "ct#1", "held_count": 1, "start_time": "2026-12-04T10:59:59Z"}
     with mock.patch.object(promoter, "slot_allows_waitlist_offer", return_value=False), \
          mock.patch.object(promoter, "release_slot_seat") as release, \
          mock.patch.object(promoter, "_live_offer_count") as live_offer_count:

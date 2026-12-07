@@ -30,7 +30,7 @@ from shared.observability import record
 
 logger = logging.getLogger(__name__)
 _dynamodb = None
-WAITLIST_OFFER_MINIMUM_LEAD_TIME = timedelta(hours=2)
+WAITLIST_OFFER_MINIMUM_LEAD_TIME = timedelta(hours=1)
 
 
 def _table(environment_name: str) -> Any:
@@ -121,7 +121,7 @@ def slot_allows_waitlist_offer(
     *,
     now: datetime | None = None,
 ) -> bool:
-    """Only allow waitlist offers when the slot starts more than two hours away."""
+    """Only allow waitlist offers when the slot starts more than one hour away."""
     starts_at = datetime.fromisoformat(str(slot["start_time"]).replace("Z", "+00:00"))
     if starts_at.tzinfo is None:
         starts_at = starts_at.replace(tzinfo=timezone.utc)
