@@ -325,6 +325,23 @@ jobs:
           JWT_SECRET_PARAMETER_NAME="/MediSlot/${ENVIRONMENT}/auth/jwt-secret"
           DATABASE_CREDENTIALS_PARAMETER_NAME="/MediSlot/${ENVIRONMENT}/database/application-credentials"
 
+          if aws ssm get-parameter \
+            --name "$JWT_SECRET_PARAMETER_NAME" \
+            --region "$AWS_REGION" \
+            --query "Parameter.Name" \
+            --output text > /dev/null 2>&1; then
+            echo "JWT signing secret already exists; preserving it."
+          else
+            JWT_SECRET="$(openssl rand -hex 32)"
+            aws ssm put-parameter \
+              --name "$JWT_SECRET_PARAMETER_NAME" \
+              --type SecureString \
+              --value "$JWT_SECRET" \
+              --region "$AWS_REGION" > /dev/null
+            unset JWT_SECRET
+            echo "Created JWT signing secret in Parameter Store."
+          fi
+
           aws cloudformation deploy \
             --template-file "$IAM_TEMPLATE" \
             --stack-name "$STACK_NAME" \
