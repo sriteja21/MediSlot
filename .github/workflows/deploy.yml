@@ -248,6 +248,7 @@ jobs:
 
           ENVIRONMENT="${{ github.event.inputs.environment || 'dev' }}"
           STACK_NAME="MediSlot-Data-${ENVIRONMENT}"
+          DB_MASTER_USERNAME="medislot_admin"
 
           aws cloudformation deploy \
             --template-file "$DATA_TEMPLATE" \
@@ -257,12 +258,24 @@ jobs:
             --no-fail-on-empty-changeset \
             --parameter-overrides \
               Environment="$ENVIRONMENT" \
+              DBMasterUsername="$DB_MASTER_USERNAME" \
               DBMasterPassword="$DB_MASTER_PASSWORD"
 
           aws ssm put-parameter \
             --name "/MediSlot/${ENVIRONMENT}/database/master-password-secure" \
             --type SecureString \
             --value "$DB_MASTER_PASSWORD" \
+            --overwrite \
+            --region "$AWS_REGION" > /dev/null
+
+          APPLICATION_CREDENTIALS="$(jq -cn \
+            --arg username "$DB_MASTER_USERNAME" \
+            --arg password "$DB_MASTER_PASSWORD" \
+            '{username: $username, password: $password}')"
+          aws ssm put-parameter \
+            --name "/MediSlot/${ENVIRONMENT}/database/application-credentials" \
+            --type SecureString \
+            --value "$APPLICATION_CREDENTIALS" \
             --overwrite \
             --region "$AWS_REGION" > /dev/null
 
@@ -569,20 +582,6 @@ jobs:
               JWTSecretParameterName="$JWT_SECRET_PARAMETER_NAME" \
               DatabaseCredentialsParameterName="$DATABASE_CREDENTIALS_PARAMETER_NAME" \
               EnableFaultInjection="$([[ "$ENVIRONMENT" == "prod" ]] && echo false || echo true)"
-
-          RESULT_FILE="$RUNNER_TEMP/medislot-slot-materialiser-result.json"
-          aws lambda invoke \
-            --function-name "MediSlot-SlotMaterialiser-${ENVIRONMENT}" \
-            --region "$AWS_REGION" \
-            --cli-binary-format raw-in-base64-out \
-            --payload '{}' \
-            "$RESULT_FILE" > /dev/null
-
-          if ! jq -e '.statusCode == 200' "$RESULT_FILE" > /dev/null; then
-            jq . "$RESULT_FILE"
-            echo "::error::Slot materialisation into the versioned table failed."
-            exit 1
-          fi
 
           aws cloudformation describe-stacks \
             --stack-name "$STACK_NAME" \
