@@ -747,6 +747,12 @@ Resources:
             RestApiId: !Ref MediSlotApi
             Path: /patients/me/waitlist-offers/{offer_id}/accept
             Method: POST
+        PatientWaitlistDecline:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/waitlist-offers/{offer_id}/decline
+            Method: POST
         PatientRefundPreview:
           Type: Api
           Properties:

@@ -1317,6 +1317,12 @@ function renderOffers(offers) {
     accept.textContent = 'Accept';
     accept.addEventListener('click', () => acceptOffer(offer, accept));
     card.appendChild(accept);
+    const decline = document.createElement('button');
+    decline.type = 'button';
+    decline.className = 'btn btn-secondary';
+    decline.textContent = 'Decline';
+    decline.addEventListener('click', () => declineOffer(offer, decline));
+    card.appendChild(decline);
     return card;
   }));
   updateOfferCountdowns();
@@ -1327,7 +1333,9 @@ function updateOfferCountdowns() {
     const seconds = Math.floor(Number(label.dataset.expiresAt) - Date.now() / 1000);
     if (seconds <= 0) {
       label.textContent = 'Expired';
-      label.closest('.patient-offer-card')?.querySelector('button')?.setAttribute('disabled', '');
+      label.closest('.patient-offer-card')?.querySelectorAll('button').forEach(button => {
+        button.disabled = true;
+      });
       return;
     }
     const minutes = Math.floor(seconds / 60);
@@ -1336,14 +1344,29 @@ function updateOfferCountdowns() {
 }
 
 async function acceptOffer(offer, button) {
-  button.disabled = true;
+  const buttons = button.closest('.patient-offer-card').querySelectorAll('button');
+  buttons.forEach(action => { action.disabled = true; });
   try {
     await fetchJson(`/api/patient/waitlist-offers/${encodeURIComponent(offer.offer_id)}/accept`, { method: 'POST' });
     showNotice('Your appointment is confirmed. You can see it under Appointments.', 'success');
     loadWaitlists();
   } catch (error) {
-    button.disabled = false;
+    buttons.forEach(action => { action.disabled = false; });
     showNotice(error.message || 'Could not accept this offer.', 'danger');
+    if (error.status === 409 || error.status === 404) loadWaitlists();
+  }
+}
+
+async function declineOffer(offer, button) {
+  const buttons = button.closest('.patient-offer-card').querySelectorAll('button');
+  buttons.forEach(action => { action.disabled = true; });
+  try {
+    await fetchJson(`/api/patient/waitlist-offers/${encodeURIComponent(offer.offer_id)}/decline`, { method: 'POST' });
+    showNotice('You declined the offer. If someone else is waiting, they may receive it next.', 'success');
+    loadWaitlists();
+  } catch (error) {
+    buttons.forEach(action => { action.disabled = false; });
+    showNotice(error.message || 'Could not decline this offer.', 'danger');
     if (error.status === 409 || error.status === 404) loadWaitlists();
   }
 }

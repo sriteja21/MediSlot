@@ -14,11 +14,12 @@ from shared.slots import (
     convert_held_seat_to_booked,
     get_slot_by_id,
     get_slot_by_key,
+    release_slot_seat,
     slot_availability_state,
 )
 from shared.appointments import create_confirmed_appointment, ensure_prepaid_payment
 from shared.database import database_transaction
-from shared.notifications import publish_appointment_notification
+from shared.notifications import publish_appointment_notification, publish_domain_event
 from shared.observability import record
 from shared.waitlist import (
     patient_holds_slot,
@@ -280,3 +281,59 @@ def accept_waitlist_offer(patient_id: str, offer_id: str) -> tuple[int, dict[str
     except Exception:
         logger.exception("Offer %s accepted but the booking event failed.", offer_id)
     return 201, {"appointment_id": appointment_id, "status": "CONFIRMED"}
+
+
+def decline_waitlist_offer(patient_id: str, offer_id: str) -> tuple[int, dict[str, Any]]:
+    now = int(time.time())
+    offers = query_all_items(
+        waitlist_offer_table(),
+        IndexName="gsi_patient_offer",
+        KeyConditionExpression=Key("patient_id").eq(patient_id) & Key("expires_at").gt(now),
+    )
+    offer = next((item for item in offers if item.get("offer_id") == offer_id), None)
+    if not offer:
+        return 404, {"message": "Active waitlist offer not found."}
+
+    if offer.get("doctor_id") and offer.get("slot_sk"):
+        slot = get_slot_by_key(str(offer["doctor_id"]), str(offer["slot_sk"]))
+    else:
+        slot = get_slot_by_id(str(offer["slot_ref"]))
+    if not slot or slot.get("is_active") is False:
+        return 409, {"message": "The offered slot is no longer available."}
+
+    try:
+        waitlist_offer_table().update_item(
+            Key={"slot_ref": offer["slot_ref"], "patient_id": patient_id},
+            UpdateExpression="SET #status = :declined REMOVE live_shard",
+            ConditionExpression="#status = :open AND offer_id = :offer AND expires_at > :now",
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={
+                ":declined": "DECLINED",
+                ":open": "OPEN",
+                ":offer": offer_id,
+                ":now": now,
+            },
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return 409, {"message": "This offer has expired or was already used."}
+        raise
+
+    record("WaitlistOffersDeclined")
+    try:
+        publish_domain_event(
+            "SlotSeatFreed",
+            {
+                "slot_id": str(offer["slot_ref"]),
+                "doctor_id": str(offer.get("doctor_id") or slot["doctor_id"]),
+                "slot_sk": str(offer.get("slot_sk") or slot["slot_sk"]),
+                "seat_held": True,
+            },
+            source="medislot.waitlist",
+        )
+    except Exception:
+        logger.exception("Offer %s was declined but the next-waiter event failed.", offer_id)
+        record("SeatHandoverEventFailures")
+        release_slot_seat(slot, held=True)
+
+    return 200, {"message": "You declined the waitlist offer.", "offer_id": offer_id}

@@ -510,6 +510,65 @@ def test_waitlist_offer_acceptance_allows_fewer_than_three_active_appointments()
     restore_offer.assert_not_called()
 
 
+def test_patient_decline_marks_offer_and_promotes_next_waiter():
+    offer = {
+        "slot_ref": "ct#1",
+        "patient_id": "p1",
+        "doctor_id": "d1",
+        "slot_sk": "1#ct",
+        "offer_id": "offer-1",
+    }
+    slot = {"slot_id": "ct#1", "doctor_id": "d1", "slot_sk": "1#ct", "is_active": True}
+    offers_table = mock.Mock()
+    with mock.patch.object(patient_waitlist, "query_all_items", return_value=[offer]), \
+         mock.patch.object(patient_waitlist, "waitlist_offer_table", return_value=offers_table), \
+         mock.patch.object(patient_waitlist, "get_slot_by_key", return_value=slot), \
+         mock.patch.object(patient_waitlist, "publish_domain_event") as publish, \
+         mock.patch.object(patient_waitlist, "record") as metric:
+        status, body = patient_waitlist.decline_waitlist_offer("p1", "offer-1")
+
+    assert status == 200
+    assert body["offer_id"] == "offer-1"
+    update = offers_table.update_item.call_args.kwargs
+    assert update["UpdateExpression"] == "SET #status = :declined REMOVE live_shard"
+    assert update["ConditionExpression"] == (
+        "#status = :open AND offer_id = :offer AND expires_at > :now"
+    )
+    assert update["ExpressionAttributeValues"][":declined"] == "DECLINED"
+    publish.assert_called_once_with(
+        "SlotSeatFreed",
+        {
+            "slot_id": "ct#1",
+            "doctor_id": "d1",
+            "slot_sk": "1#ct",
+            "seat_held": True,
+        },
+        source="medislot.waitlist",
+    )
+    metric.assert_called_once_with("WaitlistOffersDeclined")
+
+
+def test_patient_decline_releases_hold_if_promotion_event_fails():
+    offer = {
+        "slot_ref": "ct#1",
+        "patient_id": "p1",
+        "doctor_id": "d1",
+        "slot_sk": "1#ct",
+        "offer_id": "offer-1",
+    }
+    slot = {"slot_id": "ct#1", "doctor_id": "d1", "slot_sk": "1#ct", "is_active": True}
+    with mock.patch.object(patient_waitlist, "query_all_items", return_value=[offer]), \
+         mock.patch.object(patient_waitlist, "waitlist_offer_table"), \
+         mock.patch.object(patient_waitlist, "get_slot_by_key", return_value=slot), \
+         mock.patch.object(patient_waitlist, "publish_domain_event", side_effect=RuntimeError), \
+         mock.patch.object(patient_waitlist, "release_slot_seat") as release, \
+         mock.patch.object(patient_waitlist, "record"):
+        status, _ = patient_waitlist.decline_waitlist_offer("p1", "offer-1")
+
+    assert status == 200
+    release.assert_called_once_with(slot, held=True)
+
+
 def test_promoter_skips_a_waiter_who_already_holds_the_slot():
     slot = {"slot_id": "ct#1", "start_time": "2099-12-04T10:00:00Z", "consultation_type_id": "ct", "held_count": 1}
     queue = [{"patient_id": "p1", "expires_at": 9999999999}]

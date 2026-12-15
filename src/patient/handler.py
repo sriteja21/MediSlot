@@ -16,7 +16,13 @@ from botocore.exceptions import BotoCoreError, ClientError
 from shared.refunds import calculate_refund, load_refund_policy
 from shared.database import execute_query, execute_write
 from shared.photos import photo_url
-from waitlist_actions import accept_waitlist_offer, join_waitlist, list_waitlists, remove_waitlist
+from waitlist_actions import (
+    accept_waitlist_offer,
+    decline_waitlist_offer,
+    join_waitlist,
+    list_waitlists,
+    remove_waitlist,
+)
 from shared.slots import get_slot_by_id, slot_availability_state, slot_id_for_datetime, slot_sk_for
 from shared.observability import current_correlation_id, instrument
 
@@ -734,9 +740,14 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
         return _response(status_code, response)
 
     if method == "POST" and len(path_parts) == 5 and path_parts[:3] == ["patients", "me", "waitlist-offers"]:
-        status_code, response = accept_waitlist_offer(patient_id, path_parts[3])
-        logger.info("Patient waitlist offer acceptance processed.", extra={"status_code": status_code})
-        return _response(status_code, response)
+        if path_parts[4] == "accept":
+            status_code, response = accept_waitlist_offer(patient_id, path_parts[3])
+            logger.info("Patient waitlist offer acceptance processed.", extra={"status_code": status_code})
+            return _response(status_code, response)
+        if path_parts[4] == "decline":
+            status_code, response = decline_waitlist_offer(patient_id, path_parts[3])
+            logger.info("Patient waitlist offer decline processed.", extra={"status_code": status_code})
+            return _response(status_code, response)
 
     if (
         method == "GET"
