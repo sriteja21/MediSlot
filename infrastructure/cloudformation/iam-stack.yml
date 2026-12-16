@@ -83,6 +83,7 @@ Resources:
 
       ManagedPolicyArns:
         - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
 
       Policies:
 
@@ -95,7 +96,7 @@ Resources:
                 Action:
                   - logs:CreateLogGroup
                 Resource:
-                  - !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-AuthFunction-${Environment}"
+                  - !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:*"
 
               - Sid: WriteAuthLogs
                 Effect: Allow
@@ -124,6 +125,21 @@ Resources:
                 Condition:
                   StringEquals:
                     kms:ViaService: !Sub "ssm.${Region}.${AWS::URLSuffix}"
+
+        - PolicyName: !Sub "MediSlot-AuthSNSSubscriptions-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SubscribeNewAccountsToNotifications
+                Effect: Allow
+                Action:
+                  - sns:Subscribe
+                  - sns:ListSubscriptionsByTopic
+                Resource: !Sub "arn:${AWS::Partition}:sns:${Region}:${AWS::AccountId}:MediSlot-Notifications-${Environment}"
+              - Sid: UpdateAccountNotificationSubscriptionFilter
+                Effect: Allow
+                Action: sns:SetSubscriptionAttributes
+                Resource: !Sub "arn:${AWS::Partition}:sns:${Region}:${AWS::AccountId}:MediSlot-Notifications-${Environment}:*"
 
         # Authentication needs refresh-token operations.
         # TransactWriteItems supports atomic token rotation when
@@ -185,6 +201,8 @@ Resources:
             Action:
               - sts:AssumeRole
 
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
       Policies:
 
         - PolicyName: !Sub "MediSlot-AuthorizerLogging-${Environment}"
@@ -196,7 +214,7 @@ Resources:
                 Action:
                   - logs:CreateLogGroup
                 Resource:
-                  - !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-AuthorizerFunction-${Environment}"
+                  - !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:*"
 
               - Sid: WriteAuthorizerLogs
                 Effect: Allow
@@ -260,6 +278,7 @@ Resources:
 
       ManagedPolicyArns:
         - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
 
       Policies:
 
@@ -272,8 +291,7 @@ Resources:
                 Action:
                   - logs:CreateLogGroup
                 Resource:
-                  - !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-DoctorFunction-${Environment}"
-                  - !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-SlotMaterialiser-${Environment}"
+                  - !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:*"
 
               - Sid: WriteApiLogs
                 Effect: Allow
@@ -281,19 +299,23 @@ Resources:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
                 Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-ApiFunction-${Environment}:*"
                   - !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-DoctorFunction-${Environment}:*"
+                  - !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-PatientFunction-${Environment}:*"
+                  - !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-ReadApiFunction-${Environment}:*"
                   - !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-SlotMaterialiser-${Environment}:*"
 
         - PolicyName: !Sub "MediSlot-ApiReadSecrets-${Environment}"
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: ReadDatabaseCredentials
+              - Sid: ReadApplicationParameters
                 Effect: Allow
                 Action:
                   - ssm:GetParameter
                 Resource:
                   - !Sub "arn:${AWS::Partition}:ssm:${Region}:${AWS::AccountId}:parameter${DatabaseCredentialsParameterName}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${Region}:${AWS::AccountId}:parameter/MediSlot/${Environment}/booking/refund-policy"
 
               - Sid: DecryptDatabaseCredentials
                 Effect: Allow
@@ -324,12 +346,12 @@ Resources:
                   - dynamodb:TransactWriteItems
                 Resource:
                   - Fn::ImportValue:
-                      !Sub "MediSlot-SlotsTableArn-${Environment}"
+                      !Sub "MediSlot-SlotsV2TableArn-${Environment}"
                   - Fn::Sub:
                       - "${TableArn}/index/*"
                       - TableArn:
                           Fn::ImportValue:
-                            !Sub "MediSlot-SlotsTableArn-${Environment}"
+                            !Sub "MediSlot-SlotsV2TableArn-${Environment}"
 
         # ----------------------------------------------------
         # IDEMPOTENCY TABLE
@@ -351,23 +373,20 @@ Resources:
                     !Sub "MediSlot-IdempotencyTableArn-${Environment}"
 
         # ----------------------------------------------------
-        # WAITLIST TABLE
+        # Legacy waitlist offer cleanup and slot-hold reconciliation
         # ----------------------------------------------------
 
-        - PolicyName: !Sub "MediSlot-ApiWaitlist-${Environment}"
+        # Appointment and reschedule Lambdas check the waitlist before
+        # handing a freed seat to it.
+        - PolicyName: !Sub "MediSlot-ApiWaitlistRead-${Environment}"
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Sid: ManageWaitlist
+              - Sid: ReadWaitlists
                 Effect: Allow
                 Action:
-                  - dynamodb:GetItem
-                  - dynamodb:PutItem
-                  - dynamodb:UpdateItem
-                  - dynamodb:DeleteItem
                   - dynamodb:Query
-                  - dynamodb:ConditionCheckItem
-                  - dynamodb:TransactWriteItems
+                  - dynamodb:DeleteItem
                 Resource:
                   - Fn::ImportValue:
                       !Sub "MediSlot-WaitlistTableArn-${Environment}"
@@ -376,25 +395,11 @@ Resources:
                       - TableArn:
                           Fn::ImportValue:
                             !Sub "MediSlot-WaitlistTableArn-${Environment}"
-
-        # ----------------------------------------------------
-        # WAITLIST OFFER TABLE
-        # ----------------------------------------------------
-
-        - PolicyName: !Sub "MediSlot-ApiWaitlistOffer-${Environment}"
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Sid: ManageWaitlistOffers
+              - Sid: ClearWaitlistOffers
                 Effect: Allow
                 Action:
-                  - dynamodb:GetItem
-                  - dynamodb:PutItem
-                  - dynamodb:UpdateItem
-                  - dynamodb:DeleteItem
                   - dynamodb:Query
-                  - dynamodb:ConditionCheckItem
-                  - dynamodb:TransactWriteItems
+                  - dynamodb:DeleteItem
                 Resource:
                   - Fn::ImportValue:
                       !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
@@ -403,6 +408,29 @@ Resources:
                       - TableArn:
                           Fn::ImportValue:
                             !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
+
+        # ----------------------------------------------------
+        # EVENTBRIDGE AND STEP FUNCTIONS
+        # The bus and state machine live in the application stack,
+        # so they are referenced by their deterministic names.
+        # ----------------------------------------------------
+
+        - PolicyName: !Sub "MediSlot-ApiEventsAndSagas-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: PublishDomainEvents
+                Effect: Allow
+                Action: events:PutEvents
+                Resource: !Sub "arn:${AWS::Partition}:events:${Region}:${AWS::AccountId}:event-bus/MediSlot-Events-${Environment}"
+              - Sid: StartRescheduleSaga
+                Effect: Allow
+                Action: states:StartExecution
+                Resource: !Sub "arn:${AWS::Partition}:states:${Region}:${AWS::AccountId}:stateMachine:MediSlot-Reschedule-${Environment}"
+              - Sid: ReadRescheduleSaga
+                Effect: Allow
+                Action: states:DescribeExecution
+                Resource: !Sub "arn:${AWS::Partition}:states:${Region}:${AWS::AccountId}:execution:MediSlot-Reschedule-${Environment}:*"
 
         # ----------------------------------------------------
         # REFRESH TOKENS TABLE
@@ -426,31 +454,6 @@ Resources:
                       - TableArn:
                           Fn::ImportValue:
                             !Sub "MediSlot-RefreshTokensTableArn-${Environment}"
-
-        # ----------------------------------------------------
-        # NOTIFICATIONS TABLE
-        # ----------------------------------------------------
-
-        - PolicyName: !Sub "MediSlot-ApiNotifications-${Environment}"
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Sid: ManageNotifications
-                Effect: Allow
-                Action:
-                  - dynamodb:GetItem
-                  - dynamodb:PutItem
-                  - dynamodb:UpdateItem
-                  - dynamodb:DeleteItem
-                  - dynamodb:Query
-                Resource:
-                  - Fn::ImportValue:
-                      !Sub "MediSlot-NotificationsTableArn-${Environment}"
-                  - Fn::Sub:
-                      - "${TableArn}/index/*"
-                      - TableArn:
-                          Fn::ImportValue:
-                            !Sub "MediSlot-NotificationsTableArn-${Environment}"
 
         # ----------------------------------------------------
         # S3 PROFILE PHOTOS
@@ -533,12 +536,12 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: logs:CreateLogGroup
-                Resource: !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-PatientApi-${Environment}"
+                Resource: !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-PatientFunction-${Environment}"
               - Effect: Allow
                 Action:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
-                Resource: !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-PatientApi-${Environment}:*"
+                Resource: !Sub "arn:${AWS::Partition}:logs:${Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-PatientFunction-${Environment}:*"
         - PolicyName: !Sub "MediSlot-PatientApiTracing-${Environment}"
           PolicyDocument:
             Version: "2012-10-17"
@@ -554,13 +557,27 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: ssm:GetParameter
-                Resource: !Sub "arn:${AWS::Partition}:ssm:${Region}:${AWS::AccountId}:parameter${DatabaseCredentialsParameterName}"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${Region}:${AWS::AccountId}:parameter${DatabaseCredentialsParameterName}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${Region}:${AWS::AccountId}:parameter/MediSlot/${Environment}/booking/refund-policy"
               - Effect: Allow
                 Action: kms:Decrypt
                 Resource: "*"
                 Condition:
                   StringEquals:
                     kms:ViaService: !Sub "ssm.${Region}.${AWS::URLSuffix}"
+        - PolicyName: !Sub "MediSlot-PatientBookingIdempotency-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                Resource:
+                  Fn::ImportValue:
+                    !Sub "MediSlot-IdempotencyTableArn-${Environment}"
         - PolicyName: !Sub "MediSlot-PatientRefreshTokens-${Environment}"
           PolicyDocument:
             Version: "2012-10-17"
@@ -581,11 +598,56 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              - Effect: Allow
-                Action: dynamodb:Query
+              - Sid: ReadAndProjectSlots
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
                 Resource:
-                  Fn::ImportValue:
-                    !Sub "MediSlot-SlotsTableArn-${Environment}"
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+        - PolicyName: !Sub "MediSlot-PatientWaitlists-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ManageWaitlistEntries
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                Resource:
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-WaitlistTableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-WaitlistTableArn-${Environment}"
+              - Sid: AcceptWaitlistOffers
+                Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                Resource:
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
+              - Sid: PublishPatientEvents
+                Effect: Allow
+                Action: events:PutEvents
+                Resource: !Sub "arn:${AWS::Partition}:events:${Region}:${AWS::AccountId}:event-bus/MediSlot-Events-${Environment}"
         - PolicyName: !Sub "MediSlot-PatientDoctorPhotos-${Environment}"
           PolicyDocument:
             Version: "2012-10-17"

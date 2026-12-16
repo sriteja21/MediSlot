@@ -26,7 +26,7 @@ permissions:
   contents: read
 
 env:
-  AWS_REGION: ap-south-1
+  AWS_REGION: ${{ secrets.AWS_REGION || 'ap-south-1' }}
   PROJECT_NAME: MediSlot
 
   NETWORK_TEMPLATE: infrastructure/cloudformation/network-stack.yml
@@ -35,12 +35,26 @@ env:
   INIT_TEMPLATE: infrastructure/cloudformation/init-stack.yml
   APPLICATION_TEMPLATE: infrastructure/cloudformation/application-stack.yml
   EC2_TEMPLATE: infrastructure/cloudformation/ec2-app-stack.yml
+  MONITORING_TEMPLATE: infrastructure/cloudformation/monitoring-stack.yml
 
 # ============================================================
 # VALIDATE ALL TEMPLATES
 # ============================================================
 
 jobs:
+
+  unit-tests:
+    name: MediSlot Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest
+        run: python -m pip install pytest boto3 -r src/shared/layer-requirements.txt
+      - name: Run unit tests
+        run: pytest tests/unit -q --junitxml=unit-results.xml
 
   validate:
     name: Validate MediSlot Templates
@@ -63,15 +77,21 @@ jobs:
           test -f src/shared/__init__.py
           test -f src/shared/config.py
           test -f src/shared/database.py
-          test -f src/shared/logging_utils.py
+          test -f src/shared/observability.py
+          test -f src/shared/layer-requirements.txt
+          test -f src/shared/slots.py
 
           rm -rf "${LAYER_ROOT}"
           mkdir -p "${LAYER_PYTHON_DIR}"
           cp -R src/shared "${LAYER_PYTHON_DIR}/shared"
-
+          # Powertools (logging, tracing, metrics) for every function, built for
+          # the Lambda runtime platform rather than the CI runner.
+          python -m pip install --quiet             --requirement src/shared/layer-requirements.txt             --target "${LAYER_PYTHON_DIR}"             --platform manylinux2014_x86_64 --implementation cp --python-version 3.12             --only-binary=:all: --upgrade
+          rm -rf "${LAYER_PYTHON_DIR}/shared/layer-requirements.txt"
           echo "Prepared shared layer package: ${LAYER_ROOT}"
           find "${LAYER_PYTHON_DIR}/shared" -maxdepth 1 -type f -print
           test -f "${LAYER_PYTHON_DIR}/shared/__init__.py"
+          test -f "${LAYER_PYTHON_DIR}/shared/slots.py"
 
       - name: Configure Python
         uses: actions/setup-python@v5
@@ -94,7 +114,8 @@ jobs:
             "$IAM_TEMPLATE" \
             "$INIT_TEMPLATE" \
             "$APPLICATION_TEMPLATE" \
-            "$EC2_TEMPLATE"
+            "$EC2_TEMPLATE" \
+            "$MONITORING_TEMPLATE"
           do
             if [ ! -f "$template" ]; then
               echo "::error::Template not found: $template"
@@ -102,28 +123,6 @@ jobs:
             fi
 
             echo "Found: $template"
-          done
-
-      - name: Validate CloudFormation parameter files
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          for parameters in \
-            infrastructure/cloudformation/parameters/network.json \
-            infrastructure/cloudformation/parameters/data.json \
-            infrastructure/cloudformation/parameters/iam.json \
-            infrastructure/cloudformation/parameters/initializer.json \
-            infrastructure/cloudformation/parameters/application.json \
-            infrastructure/cloudformation/parameters/ec2-portal.json
-          do
-            jq -e '
-              type == "array" and length > 0 and
-              all(.[]; (.ParameterKey | type == "string") and
-                        (.ParameterValue | type == "string")) and
-              ([.[].ParameterKey] | length == (unique | length))
-            ' "$parameters" > /dev/null
-            echo "Validated: $parameters"
           done
 
       - name: Validate CloudFormation templates
@@ -137,7 +136,8 @@ jobs:
             "$IAM_TEMPLATE" \
             "$INIT_TEMPLATE" \
             "$APPLICATION_TEMPLATE" \
-            "$EC2_TEMPLATE"
+            "$EC2_TEMPLATE" \
+            "$MONITORING_TEMPLATE"
           do
             echo "========================================"
             echo "Validating $template"
@@ -157,6 +157,15 @@ jobs:
           sam validate \
             --template-file "$APPLICATION_TEMPLATE" \
             --region "$AWS_REGION"
+
+      - name: Upload prepared shared layer
+        uses: actions/upload-artifact@v4
+        with:
+          name: medislot-prepared-shared-layer
+          path: .build/lambda-layers/shared-python/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
 
 # ============================================================
 # DEPLOY NETWORK STACK
@@ -190,17 +199,14 @@ jobs:
 
           ENVIRONMENT="${{ github.event.inputs.environment || 'dev' }}"
           STACK_NAME="MediSlot-Network-${ENVIRONMENT}"
-          source infrastructure/scripts/cloudformation-parameters.sh
-          resolve_cfn_parameters \
-            infrastructure/cloudformation/parameters/network.json \
-            "$ENVIRONMENT"
 
           aws cloudformation deploy \
             --template-file "$NETWORK_TEMPLATE" \
             --stack-name "$STACK_NAME" \
             --region "$AWS_REGION" \
             --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
-            --parameter-overrides "${CFN_PARAMETER_OVERRIDES[@]}"
+            --parameter-overrides \
+              Environment="$ENVIRONMENT"
 
           aws cloudformation describe-stacks \
             --stack-name "$STACK_NAME" \
@@ -242,11 +248,7 @@ jobs:
 
           ENVIRONMENT="${{ github.event.inputs.environment || 'dev' }}"
           STACK_NAME="MediSlot-Data-${ENVIRONMENT}"
-          source infrastructure/scripts/cloudformation-parameters.sh
-          resolve_cfn_parameters \
-            infrastructure/cloudformation/parameters/data.json \
-            "$ENVIRONMENT" \
-            "$DB_MASTER_PASSWORD"
+          DB_MASTER_USERNAME="medislot_admin"
 
           aws cloudformation deploy \
             --template-file "$DATA_TEMPLATE" \
@@ -254,12 +256,26 @@ jobs:
             --region "$AWS_REGION" \
             --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
             --no-fail-on-empty-changeset \
-            --parameter-overrides "${CFN_PARAMETER_OVERRIDES[@]}"
+            --parameter-overrides \
+              Environment="$ENVIRONMENT" \
+              DBMasterUsername="$DB_MASTER_USERNAME" \
+              DBMasterPassword="$DB_MASTER_PASSWORD"
 
           aws ssm put-parameter \
             --name "/MediSlot/${ENVIRONMENT}/database/master-password-secure" \
             --type SecureString \
             --value "$DB_MASTER_PASSWORD" \
+            --overwrite \
+            --region "$AWS_REGION" > /dev/null
+
+          APPLICATION_CREDENTIALS="$(jq -cn \
+            --arg username "$DB_MASTER_USERNAME" \
+            --arg password "$DB_MASTER_PASSWORD" \
+            '{username: $username, password: $password}')"
+          aws ssm put-parameter \
+            --name "/MediSlot/${ENVIRONMENT}/database/application-credentials" \
+            --type SecureString \
+            --value "$APPLICATION_CREDENTIALS" \
             --overwrite \
             --region "$AWS_REGION" > /dev/null
 
@@ -305,17 +321,37 @@ jobs:
 
           ENVIRONMENT="${{ github.event.inputs.environment || 'dev' }}"
           STACK_NAME="MediSlot-IAM-${ENVIRONMENT}"
-          source infrastructure/scripts/cloudformation-parameters.sh
-          resolve_cfn_parameters \
-            infrastructure/cloudformation/parameters/iam.json \
-            "$ENVIRONMENT"
+
+          JWT_SECRET_PARAMETER_NAME="/MediSlot/${ENVIRONMENT}/auth/jwt-secret"
+          DATABASE_CREDENTIALS_PARAMETER_NAME="/MediSlot/${ENVIRONMENT}/database/application-credentials"
+
+          if aws ssm get-parameter \
+            --name "$JWT_SECRET_PARAMETER_NAME" \
+            --region "$AWS_REGION" \
+            --query "Parameter.Name" \
+            --output text > /dev/null 2>&1; then
+            echo "JWT signing secret already exists; preserving it."
+          else
+            JWT_SECRET="$(openssl rand -hex 32)"
+            aws ssm put-parameter \
+              --name "$JWT_SECRET_PARAMETER_NAME" \
+              --type SecureString \
+              --value "$JWT_SECRET" \
+              --region "$AWS_REGION" > /dev/null
+            unset JWT_SECRET
+            echo "Created JWT signing secret in Parameter Store."
+          fi
 
           aws cloudformation deploy \
             --template-file "$IAM_TEMPLATE" \
             --stack-name "$STACK_NAME" \
             --region "$AWS_REGION" \
             --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
-            --parameter-overrides "${CFN_PARAMETER_OVERRIDES[@]}"
+            --parameter-overrides \
+              Environment="$ENVIRONMENT" \
+              Region="$AWS_REGION" \
+              JWTSecretParameterName="$JWT_SECRET_PARAMETER_NAME" \
+              DatabaseCredentialsParameterName="$DATABASE_CREDENTIALS_PARAMETER_NAME"
 
           aws cloudformation describe-stacks \
             --stack-name "$STACK_NAME" \
@@ -363,9 +399,7 @@ jobs:
 
           test -f .aws-sam/build/template.yaml
           test -d .aws-sam/build/DatabaseInitializerFunction
-          test -d .aws-sam/build/DatabaseInitializerFunction/pymysql
-          test -d .aws-sam/build/DatabaseInitializerFunction/bcrypt
-          echo "Database initializer build output includes PyMySQL and bcrypt."
+          echo "Database initializer build output is ready for deployment."
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -380,10 +414,6 @@ jobs:
 
           ENVIRONMENT="${{ github.event.inputs.environment || 'dev' }}"
           STACK_NAME="MediSlot-DatabaseInitializer-${ENVIRONMENT}"
-          source infrastructure/scripts/cloudformation-parameters.sh
-          resolve_cfn_parameters \
-            infrastructure/cloudformation/parameters/initializer.json \
-            "$ENVIRONMENT"
           REPORTS_BUCKET="$(aws cloudformation describe-stacks \
             --stack-name "MediSlot-Data-${ENVIRONMENT}" \
             --region "$AWS_REGION" \
@@ -404,7 +434,22 @@ jobs:
             --s3-prefix "lambda/${STACK_NAME}" \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset \
-            --parameter-overrides "${CFN_PARAMETER_OVERRIDES[@]}"
+            --parameter-overrides \
+              Environment="$ENVIRONMENT"
+
+          RESULT_FILE="$RUNNER_TEMP/medislot-db-initializer-result.json"
+          aws lambda invoke \
+            --function-name "medislot-db-initializer-${ENVIRONMENT}" \
+            --region "$AWS_REGION" \
+            --cli-binary-format raw-in-base64-out \
+            --payload '{}' \
+            "$RESULT_FILE" > /dev/null
+
+          if [[ "$(jq -r '.status' "$RESULT_FILE")" != "SUCCESS" ]]; then
+            jq . "$RESULT_FILE"
+            echo "::error::MediSlot database initialization failed."
+            exit 1
+          fi
 
           aws cloudformation describe-stacks \
             --stack-name "$STACK_NAME" \
@@ -431,27 +476,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare shared Python Lambda Layer
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # This job runs on a fresh runner, so generate the layer again.
-          LAYER_ROOT="${GITHUB_WORKSPACE}/.build/lambda-layers/shared-python"
-          LAYER_PYTHON_DIR="${LAYER_ROOT}/python"
-
-          test -f src/shared/__init__.py
-          test -f src/shared/config.py
-          test -f src/shared/database.py
-          test -f src/shared/logging_utils.py
-
-          rm -rf "${LAYER_ROOT}"
-          mkdir -p "${LAYER_PYTHON_DIR}"
-          cp -R src/shared "${LAYER_PYTHON_DIR}/shared"
-
-          echo "Prepared shared layer package: ${LAYER_ROOT}"
-          find "${LAYER_PYTHON_DIR}/shared" -maxdepth 1 -type f -print
-          test -f "${LAYER_PYTHON_DIR}/shared/__init__.py"
+      - name: Download prepared shared Python layer
+        uses: actions/download-artifact@v4
+        with:
+          name: medislot-prepared-shared-layer
+          path: .build/lambda-layers/shared-python/
 
       - name: Configure Python
         uses: actions/setup-python@v5
@@ -468,15 +497,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          test -f src/patient/requirements.txt
-          grep -Fxq 'PyMySQL==1.1.1' src/patient/requirements.txt
+          test -d .build/lambda-layers/shared-python/python/pymysql
 
           sam build \
             --template-file "$APPLICATION_TEMPLATE" \
             --region "$AWS_REGION"
 
-          test -d .aws-sam/build/MediSlotPatientFunction/pymysql
-          echo "Patient Lambda build includes PyMySQL."
+          test -f .aws-sam/build/template.yaml
+          echo "SAM build succeeded; the shared layer package is uploaded separately for deployment."
 
       - name: Upload built application artifact
         uses: actions/upload-artifact@v4
@@ -543,10 +571,9 @@ jobs:
 
           ENVIRONMENT="${{ github.event.inputs.environment || 'dev' }}"
           STACK_NAME="MediSlot-Application-${ENVIRONMENT}"
-          source infrastructure/scripts/cloudformation-parameters.sh
-          resolve_cfn_parameters \
-            infrastructure/cloudformation/parameters/application.json \
-            "$ENVIRONMENT"
+
+          JWT_SECRET_PARAMETER_NAME="/MediSlot/${ENVIRONMENT}/auth/jwt-secret"
+          DATABASE_CREDENTIALS_PARAMETER_NAME="/MediSlot/${ENVIRONMENT}/database/application-credentials"
           REPORTS_BUCKET="$(aws cloudformation describe-stacks \
             --stack-name "MediSlot-Data-${ENVIRONMENT}" \
             --region "$AWS_REGION" \
@@ -567,7 +594,11 @@ jobs:
             --s3-prefix "lambda/${STACK_NAME}" \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset \
-            --parameter-overrides "${CFN_PARAMETER_OVERRIDES[@]}"
+            --parameter-overrides \
+              Environment="$ENVIRONMENT" \
+              JWTSecretParameterName="$JWT_SECRET_PARAMETER_NAME" \
+              DatabaseCredentialsParameterName="$DATABASE_CREDENTIALS_PARAMETER_NAME" \
+              EnableFaultInjection="$([[ "$ENVIRONMENT" == "prod" ]] && echo false || echo true)"
 
           aws cloudformation describe-stacks \
             --stack-name "$STACK_NAME" \
@@ -576,73 +607,13 @@ jobs:
             --output text
 
 # ============================================================
-# INITIALIZE DATABASE AFTER THE SLOT MATERIALISER IS DEPLOYED
-# ============================================================
-
-  initialize-database:
-    name: Initialize Database and Seed Demo Doctors
-    runs-on: ubuntu-latest
-    needs:
-      - deploy-database-initializer
-      - deploy-application
-
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'push'
-
-    environment: ${{ github.event.inputs.environment || 'dev' }}
-
-    steps:
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_DEPLOYMENT_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Initialize database and materialize sample slots
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          ENVIRONMENT="${{ github.event.inputs.environment || 'dev' }}"
-          RESULT_FILE="$RUNNER_TEMP/medislot-db-initializer-result.json"
-          aws lambda invoke \
-            --function-name "medislot-db-initializer-${ENVIRONMENT}" \
-            --region "$AWS_REGION" \
-            --cli-binary-format raw-in-base64-out \
-            --payload '{}' \
-            "$RESULT_FILE" > /dev/null
-
-          if [[ "$(jq -r '.status' "$RESULT_FILE")" != "SUCCESS" ]]; then
-            jq . "$RESULT_FILE"
-            echo "::error::MediSlot database initialization or sample doctor seeding failed."
-            exit 1
-          fi
-
-          if [[ "$ENVIRONMENT" == "dev" || "$ENVIRONMENT" == "test" ]]; then
-            SLOT_RESULT_FILE="$RUNNER_TEMP/medislot-slot-materialiser-result.json"
-            aws lambda invoke \
-              --function-name "MediSlot-SlotMaterialiser-${ENVIRONMENT}" \
-              --region "$AWS_REGION" \
-              --cli-binary-format raw-in-base64-out \
-              --payload '{}' \
-              "$SLOT_RESULT_FILE" > /dev/null
-
-            if ! jq -e '.statusCode == 200' "$SLOT_RESULT_FILE" > /dev/null; then
-              jq . "$SLOT_RESULT_FILE"
-              echo "::error::MediSlot sample slot materialisation failed."
-              exit 1
-            fi
-          fi
-
-# ============================================================
 # DEPLOY EC2 FLASK PORTAL
 # ============================================================
 
   deploy-ec2-app:
     name: Deploy EC2 Flask Portal
     runs-on: ubuntu-latest
-    needs: initialize-database
+    needs: deploy-application
 
     if: >
       github.event_name == 'workflow_dispatch' ||
@@ -679,12 +650,10 @@ jobs:
           aws s3 cp "$ARTIFACT_PATH" "s3://${REPORTS_BUCKET}/${ARTIFACT_KEY}" \
             --region "$AWS_REGION"
 
-          source infrastructure/scripts/cloudformation-parameters.sh
-          resolve_cfn_parameters \
-            infrastructure/cloudformation/parameters/ec2-portal.json \
-            "$ENVIRONMENT" \
-            "" \
-            "$ARTIFACT_KEY"
+          PARAMETERS=(
+            Environment="$ENVIRONMENT"
+            AppArtifactKey="$ARTIFACT_KEY"
+          )
 
           aws cloudformation deploy \
             --template-file "$EC2_TEMPLATE" \
@@ -692,7 +661,7 @@ jobs:
             --region "$AWS_REGION" \
             --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
             --no-fail-on-empty-changeset \
-            --parameter-overrides "${CFN_PARAMETER_OVERRIDES[@]}"
+            --parameter-overrides "${PARAMETERS[@]}"
 
           aws cloudformation describe-stacks \
             --stack-name "$STACK_NAME" \
@@ -710,6 +679,62 @@ jobs:
 # DEPLOYMENT SUMMARY
 # ============================================================
 
+  deploy-monitoring:
+    name: Deploy Monitoring (dashboard, alarms, SNS)
+    runs-on: ubuntu-latest
+    needs: deploy-application
+
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push'
+
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOYMENT_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy monitoring stack
+        shell: bash
+        env:
+          ALARM_EMAIL: ${{ secrets.ALARM_EMAIL }}
+        run: |
+          set -euo pipefail
+          ENVIRONMENT="${{ github.event.inputs.environment || 'dev' }}"
+          if [[ -z "${ALARM_EMAIL}" ]]; then
+            echo "::error::Set the ALARM_EMAIL environment secret; alarms are delivered to it through SNS."
+            exit 1
+          fi
+          # The template is over CloudFormation's 51,200-byte inline limit, so it
+          # is uploaded to the existing private reports bucket first.
+          REPORTS_BUCKET="$(aws cloudformation describe-stacks \
+            --stack-name "MediSlot-Data-${ENVIRONMENT}" \
+            --region "$AWS_REGION" \
+            --query "Stacks[0].Outputs[?OutputKey=='ReportsBucketName'].OutputValue | [0]" \
+            --output text)"
+          if [[ -z "$REPORTS_BUCKET" || "$REPORTS_BUCKET" == "None" ]]; then
+            echo "::error::Could not resolve the reports bucket for ${ENVIRONMENT}."
+            exit 1
+          fi
+          aws cloudformation deploy \
+            --template-file "$MONITORING_TEMPLATE" \
+            --stack-name "MediSlot-Monitoring-${ENVIRONMENT}" \
+            --region "$AWS_REGION" \
+            --s3-bucket "$REPORTS_BUCKET" \
+            --s3-prefix "cloudformation/MediSlot-Monitoring-${ENVIRONMENT}" \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides \
+              Environment="$ENVIRONMENT" \
+              AlarmEmail="$ALARM_EMAIL"
+          echo "Dashboard: https://${AWS_REGION}.console.aws.amazon.com/cloudwatch/home?region=${AWS_REGION}#dashboards/dashboard/medislot-operations-${ENVIRONMENT}"
+          echo "Confirm the SNS subscription email sent to the alarm address before alarms can be delivered."
+
   deployment-summary:
     name: MediSlot Deployment Summary
     runs-on: ubuntu-latest
@@ -721,6 +746,7 @@ jobs:
       - deploy-database-initializer
       - deploy-application
       - deploy-ec2-app
+      - deploy-monitoring
 
     if: >
       always() &&

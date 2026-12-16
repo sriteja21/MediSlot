@@ -1,60 +1,53 @@
 {% extends "patient/_layout.html" %}
 
-{% block title %}Doctor Profile | MediSlot{% endblock %}
+{% block title %}Book a visit | MediSlot{% endblock %}
 
 {% block page_content %}
 <section class="patient-screen" data-patient-page="doctor-profile" data-doctor-id="{{ doctor_id }}">
-  <header class="patient-page-heading">
-    <div>
-      <a class="patient-back-link" id="doctorBackLink" href="{{ back_url }}">&larr; Back to results</a>
-      <p class="patient-eyebrow">DOCTOR PROFILE</p>
-      <h1 id="doctorProfileTitle">Doctor profile</h1>
-    </div>
-  </header>
+  <a class="patient-back-link" href="{{ url_for('patient_doctors') }}">&larr; Back to doctors</a>
+  <h1 class="sr-only">Book a visit</h1>
 
-  <div id="doctorProfileLoading" class="patient-loading"><span class="spinner" aria-hidden="true"></span><span>Loading doctor profile...</span></div>
-  <div id="doctorProfileError" class="patient-state-error" role="alert" hidden></div>
-  <section id="doctorProfileContent" class="public-doctor-profile" aria-live="polite"></section>
+  <div id="doctorProfileLoading" class="patient-loading"><span class="spinner"></span><span>Loading doctor profile...</span></div>
+  <div id="doctorProfileError" class="patient-inline-error" role="alert" hidden></div>
+  <section id="doctorProfileContent" class="doctor-profile-content" aria-live="polite"></section>
 
-  <section class="patient-profile-section" aria-labelledby="slotsTitle">
-    <div class="patient-section-title-row">
-      <div><h2 id="slotsTitle">Free seats</h2><p id="availabilityRangeDescription">Browse the doctor's open appointments by week.</p></div>
-      <span class="patient-timezone-label" id="patientTimezoneLabel"></span>
-    </div>
-    <div id="doctorSlotsLoading" class="patient-loading" hidden><span class="spinner" aria-hidden="true"></span><span>Loading availability...</span></div>
-    <div id="doctorSlotsError" class="patient-state-error" role="alert" hidden></div>
+  <section class="patient-booking-section" aria-labelledby="bookingTitle">
     <div class="patient-week-controls" aria-label="Availability week">
-      <button class="btn btn-secondary btn-sm" type="button" id="previousAvailabilityWeek">&larr; Earlier</button>
-      <strong id="availabilityWeekLabel"></strong>
-      <button class="btn btn-secondary btn-sm" type="button" id="nextAvailabilityWeek">Later &rarr;</button>
+      <h2 id="bookingTitle" class="section-title">Pick a time</h2>
+      <div class="date-nav">
+        <button class="btn btn-secondary btn-sm" type="button" id="previousAvailabilityWeek" aria-label="Previous week">&larr;</button>
+        <strong id="availabilityWeekLabel" class="date-nav-label"></strong>
+        <button class="btn btn-secondary btn-sm" type="button" id="nextAvailabilityWeek" aria-label="Next week">&rarr;</button>
+      </div>
     </div>
     <div class="patient-slot-filters">
-      <label class="patient-slot-type">
-        <span class="visually-hidden">Consultation type</span>
-        <select class="form-control" id="slotConsultationType" aria-label="Consultation type"></select>
+      <label class="patient-search-field patient-slot-type">
+        <span>Visit type</span>
+        <select class="form-control" id="consultationSelect">
+          <option value="">All visit types</option>
+        </select>
       </label>
       <label class="patient-free-seats-filter">
-        <input type="checkbox" id="onlyFreeSeats">
-        <span>Only slots with free seats</span>
+        <input type="checkbox" id="onlyFreeSeats" checked>
+        <span>Hide full times</span>
       </label>
+      <div class="patient-booking-selection" aria-live="polite">
+        <div>
+          <strong id="bookingSelectionTitle">Choose a time</strong>
+          <span id="bookingSelectionText">Select an open time below.</span>
+        </div>
+        <button type="button" class="btn btn-primary" id="bookAppointmentButton" disabled>Book appointment</button>
+      </div>
     </div>
     <div class="patient-slot-summary" aria-live="polite">
       <span id="openSlotCount"></span>
       <span id="freeSeatCount"></span>
-      <span class="patient-timezone-note" id="doctorTimezoneNote"></span>
+      <span id="slotTimezone"></span>
     </div>
-    <div id="doctorSlotsEmpty" class="patient-empty" hidden>No appointments match this week and consultation type. Try another week or turn off the free-seats filter.</div>
-    <div id="doctorSlotGroups" class="patient-slot-days"></div>
-  </section>
-
-  <section id="slotSummary" class="slot-summary" hidden aria-live="polite">
-    <div><p class="patient-eyebrow">SELECTED SLOT</p><h2 id="slotSummaryDoctor"></h2><p id="slotSummaryDetails"></p><strong id="slotSummaryFee"></strong></div>
-    <button class="btn btn-secondary" type="button" disabled title="Booking will be available in a later milestone">Book appointment · Coming soon</button>
+    <div id="slotLoading" class="patient-loading" hidden><span class="spinner"></span><span>Checking availability...</span></div>
+    <div id="slotError" class="patient-inline-error" role="alert" hidden></div>
+    <div id="slotResults" class="patient-slot-days" aria-live="polite"></div>
+    <div id="slotEmptyState" class="patient-empty" hidden>No open times this week. Try the next week, or show full times to join a waitlist.</div>
   </section>
 </section>
-{% endblock %}
-
-{% block patient_scripts %}
-<script>window.MEDI_INITIAL_DOCTOR = {{ initial_doctor|tojson }}; window.MEDI_INITIAL_ERROR = {{ initial_error|default('')|tojson }};</script>
-<script src="{{ url_for('static', filename='js/patient/doctor-profile.js') }}" defer></script>
 {% endblock %}

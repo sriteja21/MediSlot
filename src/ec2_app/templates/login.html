@@ -18,7 +18,6 @@
 
     <form action="{{ url_for('login') }}" method="POST" id="loginForm">
       <input type="hidden" id="loginRole" name="role" value="{{ selected_role }}">
-      <input type="hidden" name="next" value="{{ next_url or '' }}">
       <div class="form-group">
         <label for="email">Email Address</label>
         <input
@@ -46,14 +45,14 @@
         >
       </div>
 
-      <button type="submit" class="btn btn-primary btn-block" id="loginSubmit" style="margin-top: 1.5rem; padding: 0.85rem;">
+      <button type="submit" class="btn btn-primary btn-block auth-submit" id="loginSubmit">
         Sign in as {{ selected_role|title }}
       </button>
     </form>
 
     <div class="auth-footer">
       <span>New to MediSlot?</span>
-      <a id="registerLink" href="{{ url_for('register', role=selected_role) }}" style="font-weight: 600; margin-left: 0.35rem;">Create an account</a>
+      <a id="registerLink" href="{{ url_for('register', role=selected_role) }}">Create an account</a>
     </div>
   </div>
 </div>
@@ -62,6 +61,7 @@
 {% block scripts %}
 <script>
   (() => {
+    sessionStorage.removeItem('medislotDoctorName');
     const roleInput = document.getElementById('loginRole');
     const submitButton = document.getElementById('loginSubmit');
     const registerLink = document.getElementById('registerLink');
@@ -71,10 +71,7 @@
       const role = option.dataset.roleChoice;
       roleInput.value = role;
       submitButton.textContent = `Sign in as ${role === 'doctor' ? 'Doctor' : 'Patient'}`;
-      const registerQuery = new URLSearchParams({ role });
-      const nextUrl = document.querySelector('[name="next"]').value;
-      if (nextUrl) registerQuery.set('next', nextUrl);
-      registerLink.href = `/register?${registerQuery}`;
+      registerLink.href = `/register?role=${role}`;
       options.forEach(item => {
         const selected = item === option;
         item.classList.toggle('active', selected);

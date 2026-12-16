@@ -1,0 +1,37 @@
+{% extends "patient/_layout.html" %}
+
+{% block title %}Payments | MediSlot{% endblock %}
+
+{% block page_content %}
+<section class="patient-screen" data-patient-page="payments">
+  <header class="page-header">
+    <div>
+      <h1 class="page-title">Payments</h1>
+      <p class="page-subtitle">You pay when you book. Refunds for cancelled visits show here too.</p>
+    </div>
+    <button type="button" class="btn btn-secondary btn-sm" id="refreshPatientPayments">Refresh</button>
+  </header>
+
+  <div class="stats-grid">
+    <article class="stat-card tone-success"><div class="stat-label">Paid</div><div class="stat-value" id="paymentTotalPaid">—</div></article>
+    <article class="stat-card"><div class="stat-label">Paid visits</div><div class="stat-value" id="paymentTotalVisits">—</div></article>
+    <article class="stat-card"><div class="stat-label">Refunds</div><div class="stat-value" id="paymentTotalRefunded">—</div></article>
+  </div>
+
+  <div class="filter-bar">
+    <input type="hidden" id="paymentStatusFilter" value="">
+    <input type="search" id="paymentSearch" class="form-control filter-search" placeholder="Search doctor or visit" aria-label="Search payments">
+    <input type="hidden" id="paymentDateFrom"><input type="hidden" id="paymentDateTo">
+  </div>
+  <div id="patientPaymentsError" class="patient-inline-error" role="alert" hidden></div>
+  <div id="patientPaymentsLoading" class="patient-loading"><span class="spinner"></span><span>Loading payments…</span></div>
+  <div id="patientPaymentsContainer" class="patient-table-wrap" hidden>
+    <table class="table patient-table">
+      <thead><tr><th>Visit date</th><th>Doctor</th><th>Visit</th><th class="num">Amount</th><th>Status</th><th class="actions"><span class="sr-only">Details</span></th></tr></thead>
+      <tbody id="patientPaymentsBody"></tbody>
+    </table>
+  </div>
+  <div id="patientPaymentsEmpty" class="patient-empty" hidden>No payments match.</div>
+</section>
+
+{% endblock %}

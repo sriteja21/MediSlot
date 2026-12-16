@@ -227,6 +227,15 @@ Resources:
               KeyType: RANGE
           Projection:
             ProjectionType: ALL
+        - IndexName: gsi_doctor_time
+          KeySchema:
+            - AttributeName: doctor_id
+              KeyType: HASH
+            - AttributeName: start_time
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
 
@@ -241,6 +250,62 @@ Resources:
       Tags:
         - Key: Name
           Value: !Sub "MediSlot-Slots-${Environment}"
+        - Key: Project
+          Value: MediSlot
+        - Key: Environment
+          Value: !Ref Environment
+
+  # A new physical table avoids attempting an in-place key-schema change.
+  # The legacy Slots table and exports remain available during the cutover.
+  MediSlotSlotsV2Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "MediSlot-Slots-v2-${Environment}"
+      BillingMode: !Ref DynamoDBBillingMode
+      AttributeDefinitions:
+        - AttributeName: doctor_id
+          AttributeType: S
+        - AttributeName: slot_sk
+          AttributeType: S
+        - AttributeName: consultation_type_id
+          AttributeType: S
+        - AttributeName: start_time
+          AttributeType: S
+      KeySchema:
+        - AttributeName: doctor_id
+          KeyType: HASH
+        - AttributeName: slot_sk
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: gsi_type_time
+          KeySchema:
+            - AttributeName: consultation_type_id
+              KeyType: HASH
+            - AttributeName: start_time
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: gsi_doctor_time
+          KeySchema:
+            - AttributeName: doctor_id
+              KeyType: HASH
+            - AttributeName: start_time
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      Tags:
+        - Key: Name
+          Value: !Sub "MediSlot-Slots-v2-${Environment}"
         - Key: Project
           Value: MediSlot
         - Key: Environment
@@ -481,7 +546,7 @@ Resources:
   # DYNAMODB TABLE 6: NOTIFICATIONS
   # ==========================================================
 
-  # Notification history with a sparse retry index for unsent items.
+  # Notification history and SNS dispatch log.
 
   MediSlotNotificationsTable:
     Type: AWS::DynamoDB::Table
@@ -494,26 +559,12 @@ Resources:
           AttributeType: S
         - AttributeName: notification_id
           AttributeType: S
-        - AttributeName: retry_shard
-          AttributeType: S
-        - AttributeName: next_attempt_at
-          AttributeType: N
 
       KeySchema:
         - AttributeName: recipient_user_id
           KeyType: HASH
         - AttributeName: notification_id
           KeyType: RANGE
-
-      GlobalSecondaryIndexes:
-        - IndexName: gsi_retry
-          KeySchema:
-            - AttributeName: retry_shard
-              KeyType: HASH
-            - AttributeName: next_attempt_at
-              KeyType: RANGE
-          Projection:
-            ProjectionType: ALL
 
       PointInTimeRecoverySpecification:
         PointInTimeRecoveryEnabled: true
@@ -533,6 +584,26 @@ Resources:
           Value: MediSlot
         - Key: Environment
           Value: !Ref Environment
+
+  MediSlotNotificationDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "MediSlot-Notifications-${Environment}-dlq.fifo"
+      FifoQueue: true
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  MediSlotNotificationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "MediSlot-Notifications-${Environment}.fifo"
+      FifoQueue: true
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 180
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt MediSlotNotificationDeadLetterQueue.Arn
+        maxReceiveCount: 5
 
   # ==========================================================
   # S3 BUCKET 1: PROFILE PHOTOS
@@ -672,6 +743,12 @@ Outputs:
     Export:
       Name: !Sub "MediSlot-SlotsTableName-${Environment}"
 
+  SlotsV2TableName:
+    Description: Versioned DynamoDB slots table used by the current application.
+    Value: !Ref MediSlotSlotsV2Table
+    Export:
+      Name: !Sub "MediSlot-SlotsV2TableName-${Environment}"
+
   IdempotencyTableName:
     Description: DynamoDB idempotency table.
     Value: !Ref MediSlotIdempotencyTable
@@ -702,6 +779,12 @@ Outputs:
     Export:
       Name: !Sub "MediSlot-NotificationsTableName-${Environment}"
 
+  NotificationQueueUrl:
+    Description: FIFO queue URL used by application notification producers.
+    Value: !Ref MediSlotNotificationQueue
+    Export:
+      Name: !Sub "MediSlot-NotificationQueueUrl-${Environment}"
+
   ProfilePhotosBucketName:
     Description: Private S3 bucket for doctor profile photos.
     Value: !Ref MediSlotProfilePhotosBucket
@@ -726,6 +809,12 @@ Outputs:
     Export:
       Name: !Sub "MediSlot-SlotsTableArn-${Environment}"
 
+  SlotsV2TableArn:
+    Description: Versioned DynamoDB slots table ARN for current application IAM policies.
+    Value: !GetAtt MediSlotSlotsV2Table.Arn
+    Export:
+      Name: !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+
   IdempotencyTableArn:
     Description: DynamoDB idempotency table ARN for IAM policies.
     Value: !GetAtt MediSlotIdempotencyTable.Arn
@@ -749,6 +838,12 @@ Outputs:
     Value: !GetAtt MediSlotNotificationsTable.Arn
     Export:
       Name: !Sub "MediSlot-NotificationsTableArn-${Environment}"
+
+  NotificationQueueArn:
+    Description: FIFO notification queue ARN for producer and dispatcher IAM policies.
+    Value: !GetAtt MediSlotNotificationQueue.Arn
+    Export:
+      Name: !Sub "MediSlot-NotificationQueueArn-${Environment}"
 
   ProfilePhotosBucketArn:
     Description: Profile photos bucket ARN for IAM policies.

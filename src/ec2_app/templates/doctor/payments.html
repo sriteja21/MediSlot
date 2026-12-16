@@ -1,0 +1,118 @@
+{% extends "base.html" %}
+
+{% block title %}Payments | MediSlot{% endblock %}
+
+{% block content %}
+<div class="app-wrapper">
+  {% include "doctor/_sidebar.html" %}
+
+  <main class="main-content">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Payments</h1>
+        <p class="page-subtitle">Patients pay when they book. Cancelled visits are refunded from Refunds.</p>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" id="refreshPayments">Refresh</button>
+    </div>
+
+    <div id="paymentsError" class="page-alert" hidden></div>
+
+    <div class="stats-grid">
+      <div class="stat-card tone-success"><div class="stat-label">Collected</div><div class="stat-value" id="totalPaid">—</div><div class="stat-sub" id="countPaid"></div></div>
+      <div class="stat-card"><div class="stat-label">For cancelled visits</div><div class="stat-value" id="totalCancelled">—</div><div class="stat-sub">See Refunds for what is owed back</div></div>
+    </div>
+
+
+    <div id="paymentsLoading" class="loading-container"><div class="spinner spinner-lg"></div></div>
+    <div id="paymentsTableContainer" class="table-container" hidden>
+      <table class="table">
+        <thead><tr><th>Visit</th><th>Patient</th><th>Type</th><th class="num">Amount</th><th>Status</th></tr></thead>
+        <tbody id="paymentsTableBody"></tbody>
+      </table>
+    </div>
+    <div id="paymentsEmpty" class="empty-state" hidden>
+      <div class="empty-title">No payments here</div>
+      <p class="empty-desc">Payments appear when patients book a paid visit.</p>
+    </div>
+  </main>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const doctorTimeZone = {{ doctor_timezone|tojson }};
+  const esc = MediSlotText.escape;
+  let payments = [];
+
+  document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('refreshPayments').addEventListener('click', loadPayments);
+    loadPayments();
+  });
+
+  async function loadPayments() {
+    document.getElementById('paymentsLoading').hidden = false;
+    document.getElementById('paymentsError').hidden = true;
+    try {
+      const response = await fetch('/api/doctor/payments');
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.message || result.error || 'Could not load payments.');
+      payments = result.payments || [];
+      render();
+    } catch (error) {
+      MediSlotPageAlert.show('paymentsError', error.message, 'danger');
+    } finally {
+      document.getElementById('paymentsLoading').hidden = true;
+    }
+  }
+
+  function showPayment(payment) {
+    MediSlotDialog.details({
+      title: 'Payment',
+      subtitle: `${payment.patient_name || 'Patient'} · ${MediSlotTime.formatShort(payment.appointment_time, doctorTimeZone)}`,
+      rows: [
+        ['Visit', MediSlotText.kind(payment.consultation_type_name)],
+        ['Amount', MediSlotMoney.formatINR(payment.amount || 0, 0)],
+        ['Status', isCancelled(payment)
+          ? MediSlotStatus.badge('APPOINTMENT', payment.appointment_status)
+          : MediSlotStatus.badge('PAYMENT', payment.payment_status)],
+        ['Paid', 'When the patient booked'],
+        ['Recorded', MediSlotTime.formatShort(payment.created_at, doctorTimeZone)],
+      ],
+      note: '',
+    });
+  }
+
+  function isCancelled(payment) {
+    return String(payment.appointment_status || '').startsWith('CANCELLED');
+  }
+
+  function render() {
+    const paid = payments.filter(p => p.payment_status === 'SUCCESS');
+    const sum = list => list.reduce((total, p) => total + Number(p.amount || 0), 0);
+    document.getElementById('totalPaid').textContent = MediSlotMoney.formatINR(sum(paid), 0);
+    document.getElementById('countPaid').textContent = `${paid.length} visit${paid.length === 1 ? '' : 's'}`;
+    document.getElementById('totalCancelled').textContent = MediSlotMoney.formatINR(sum(payments.filter(isCancelled)), 0);
+
+    const rows = payments;
+    document.getElementById('paymentsTableBody').innerHTML = rows.map((payment, index) => `
+      <tr data-row="${index}" tabindex="0">
+        <td><strong>${esc(MediSlotTime.formatShort(payment.appointment_time, doctorTimeZone))}</strong></td>
+        <td>${esc(payment.patient_name || 'Patient')}</td>
+        <td>${esc(MediSlotText.kind(payment.consultation_type_name))}</td>
+        <td class="num">${MediSlotMoney.formatINR(payment.amount || 0, 0)}</td>
+        <td>${isCancelled(payment)
+          ? MediSlotStatus.badgeHtml('APPOINTMENT', payment.appointment_status)
+          : MediSlotStatus.badgeHtml('PAYMENT', payment.payment_status)}</td>
+      </tr>`).join('');
+    document.querySelectorAll('#paymentsTableBody tr[data-row]').forEach(tr => {
+      const open = () => showPayment(rows[tr.dataset.row]);
+      tr.addEventListener('click', open);
+      tr.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); }
+      });
+    });
+    document.getElementById('paymentsTableContainer').hidden = rows.length === 0;
+    document.getElementById('paymentsEmpty').hidden = rows.length > 0;
+  }
+</script>
+{% endblock %}

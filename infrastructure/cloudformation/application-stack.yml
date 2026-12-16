@@ -33,37 +33,16 @@ Parameters:
       Name of the SSM parameter containing the database credentials.
     Default: /MediSlot/dev/database/application-credentials
 
-  MaxDoctorPageSize:
-    Type: Number
-    MinValue: 1
-    MaxValue: 200
-    Description: Required environment configuration for the maximum doctor-search page size.
-
-  MaxSlotRangeDays:
-    Type: Number
-    MinValue: 1
-    MaxValue: 30
-    Description: Required environment configuration for the maximum slot-query date range.
-
-  SlotWindowDays:
-    Type: Number
-    MinValue: 1
-    MaxValue: 90
-    Description: Required environment configuration for the rolling patient slot window.
-
-  ProfilePhotoUrlTtlSeconds:
-    Type: Number
-    Default: 900
-    MinValue: 60
-    MaxValue: 3600
-    Description: Expiration in seconds for signed doctor profile-photo URLs.
-
-  LogLevel:
+  EnableFaultInjection:
     Type: String
-    Default: INFO
-    AllowedValues: [INFO, WARN, ERROR]
-    Description: Application log level for all Lambda functions.
+    Description: Enables only test fault injection for reschedule compensation tests.
+    AllowedValues: ["true", "false"]
+    Default: "false"
 
+  RefundPolicyJson:
+    Type: String
+    Description: JSON refund policy shared by patient and doctor cancellation flows.
+    Default: '{"tiers":[{"minimum_hours":48,"refund_percent":100,"inclusive":false,"name":"more_than_48_hours"},{"minimum_hours":24,"refund_percent":75,"inclusive":false,"name":"24_to_48_hours"},{"minimum_hours":6,"refund_percent":50,"inclusive":false,"name":"6_to_24_hours"},{"minimum_hours":0,"refund_percent":0,"inclusive":true,"name":"less_than_6_hours"}],"doctor_refund_percent":100,"no_show_refund_percent":0}'
 
 # ============================================================
 # GLOBAL LAMBDA CONFIGURATION
@@ -86,13 +65,14 @@ Globals:
       Variables:
 
         ENVIRONMENT: !Ref Environment
-
-        LOG_LEVEL: !Ref LogLevel
+        POWERTOOLS_METRICS_NAMESPACE: medislot
+        POWERTOOLS_LOG_LEVEL: INFO
+        POWERTOOLS_LOGGER_LOG_EVENT: "false"
 
         JWT_SECRET_PARAMETER_NAME: !Ref JWTSecretParameterName
 
         DATABASE_CREDENTIALS_PARAMETER_NAME: !Ref DatabaseCredentialsParameterName
-
+        REFUND_POLICY_PARAMETER_NAME: !Sub "/MediSlot/${Environment}/booking/refund-policy"
         # ----------------------------------------------------
         # RDS CONFIGURATION
         # Imported from the existing Data stack.
@@ -127,7 +107,7 @@ Globals:
 
         SLOTS_TABLE:
           Fn::ImportValue:
-            !Sub "MediSlot-SlotsTableName-${Environment}"
+            !Sub "MediSlot-SlotsV2TableName-${Environment}"
 
         IDEMPOTENCY_TABLE:
           Fn::ImportValue:
@@ -136,14 +116,11 @@ Globals:
         WAITLIST_TABLE:
           Fn::ImportValue:
             !Sub "MediSlot-WaitlistTableName-${Environment}"
-
         WAITLIST_OFFER_TABLE:
           Fn::ImportValue:
             !Sub "MediSlot-WaitlistOfferTableName-${Environment}"
 
-        NOTIFICATIONS_TABLE:
-          Fn::ImportValue:
-            !Sub "MediSlot-NotificationsTableName-${Environment}"
+        EVENT_BUS_NAME: !Ref MediSlotEventBus
 
 # ============================================================
 # RESOURCES
@@ -151,10 +128,32 @@ Globals:
 
 Resources:
 
+  RefundPolicyParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/MediSlot/${Environment}/booking/refund-policy"
+      Type: String
+      Value: !Ref RefundPolicyJson
+      Description: Shared MediSlot cancellation refund tiers.
+      Tags:
+        Project: MediSlot
+        Environment: !Ref Environment
+
+  WaitlistHoldDurationParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/MediSlot/${Environment}/waitlist/hold-seconds"
+      Type: String
+      Value: "900"
+      Description: Duration of a waitlist seat offer in seconds.
+      Tags:
+        Project: MediSlot
+        Environment: !Ref Environment
+
   # ==========================================================
   # SHARED PYTHON LAMBDA LAYER
   #
-  # Source of truth: src/shared/
+  # Source of truth: src/shared/, including the shared slot repository.
   # The GitHub Actions workflow generates the layer package at
   # <repo-root>/.build/lambda-layers/shared-python/python/shared/
   # before sam validate / sam build / sam deploy run.
@@ -192,47 +191,8 @@ Resources:
 
       Cors:
         AllowOrigin: "'*'"
-        AllowHeaders: "'Content-Type,Authorization,X-Correlation-ID'"
+        AllowHeaders: "'Content-Type,Authorization,Idempotency-Key,X-Correlation-Id'"
         AllowMethods: "'GET,POST,PUT,PATCH,DELETE,OPTIONS'"
-
-      Models:
-        Empty:
-          type: object
-          title: Empty
-          properties: {}
-        PatientProfile:
-          type: object
-          title: PatientProfile
-          additionalProperties: false
-          required:
-            - name
-            - date_of_birth
-          properties:
-            name:
-              type: string
-              minLength: 1
-              maxLength: 150
-            date_of_birth:
-              type: string
-              format: date
-            gender:
-              type: string
-              enum: [female, male, other, ""]
-            phone:
-              type: string
-              maxLength: 24
-            city:
-              type: string
-              maxLength: 100
-            emergency_contact_name:
-              type: string
-              maxLength: 150
-            emergency_contact_phone:
-              type: string
-              maxLength: 24
-            notes:
-              type: string
-              maxLength: 2000
 
       # All routes require JWT authorization by default.
       # Public authentication routes explicitly disable the
@@ -268,6 +228,7 @@ Resources:
 
   MediSlotAuthFunction:
     Type: AWS::Serverless::Function
+
     Properties:
 
       FunctionName: !Sub "MediSlot-AuthFunction-${Environment}"
@@ -288,6 +249,7 @@ Resources:
       Role:
         Fn::ImportValue:
           !Sub "MediSlot-AuthLambdaRoleArn-${Environment}"
+
       VpcConfig:
 
         SecurityGroupIds:
@@ -300,6 +262,11 @@ Resources:
 
           - Fn::ImportValue:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
+
+      Environment:
+        Variables:
+          MEDISLOT_SERVICE: auth
+          SNS_NOTIFICATION_TOPIC_ARN: !Ref MediSlotNotificationTopic
 
       Events:
 
@@ -383,6 +350,13 @@ Resources:
             Path: /auth/logout
             Method: POST
 
+        ChangePassword:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /auth/change-password
+            Method: POST
+
   # ==========================================================
   # AUTHORIZATION LAMBDA
   #
@@ -398,6 +372,7 @@ Resources:
 
   MediSlotAuthorizerFunction:
     Type: AWS::Serverless::Function
+
     Properties:
 
       FunctionName: !Sub "MediSlot-AuthorizerFunction-${Environment}"
@@ -418,8 +393,10 @@ Resources:
       Role:
         Fn::ImportValue:
           !Sub "MediSlot-AuthorizerLambdaRoleArn-${Environment}"
+
       Environment:
         Variables:
+          MEDISLOT_SERVICE: authorizer
 
           ENVIRONMENT: !Ref Environment
 
@@ -430,6 +407,57 @@ Resources:
               !Sub "MediSlot-RefreshTokensTableName-${Environment}"
 
   # ==========================================================
+  # SHARED READ API
+  # ==========================================================
+
+  MediSlotReadApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "MediSlot-ReadApiFunction-${Environment}"
+      Description: !Sub "Shared doctor and patient read API (${Environment})."
+      CodeUri: ../../src/read_api/
+      Handler: handler.lambda_handler
+      Timeout: 30
+      MemorySize: 512
+      Role:
+        Fn::ImportValue:
+          !Sub "MediSlot-ApiLambdaRoleArn-${Environment}"
+      VpcConfig:
+        SecurityGroupIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-LambdaSecurityGroupId-${Environment}"
+        SubnetIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet1Id-${Environment}"
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
+      Environment:
+        Variables:
+          MEDISLOT_SERVICE: read-api
+          PROFILE_PHOTO_BUCKET:
+            Fn::ImportValue:
+              !Sub "MediSlot-ProfilePhotosBucketName-${Environment}"
+      Events:
+        SlotsGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /slots
+            Method: GET
+        DoctorConsultationTypesGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /doctors/me/consultation-types
+            Method: GET
+        PatientDoctorProfileGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/doctors/{doctor_id}
+            Method: GET
+
+  # ==========================================================
   # DOCTOR BUSINESS API
   # ==========================================================
 
@@ -437,7 +465,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "MediSlot-DoctorFunction-${Environment}"
-      Description: !Sub "MediSlot doctor profile and schedule API (${Environment})."
+      Description: !Sub "MediSlot doctor profile and configuration API (${Environment})."
       CodeUri: ../../src/doctor/
       Handler: handler.lambda_handler
       Timeout: 30
@@ -456,12 +484,13 @@ Resources:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
       Environment:
         Variables:
+          MEDISLOT_SERVICE: doctor-api
           PROFILE_PHOTO_BUCKET:
             Fn::ImportValue:
               !Sub "MediSlot-ProfilePhotosBucketName-${Environment}"
           SLOTS_TABLE:
             Fn::ImportValue:
-              !Sub "MediSlot-SlotsTableName-${Environment}"
+              !Sub "MediSlot-SlotsV2TableName-${Environment}"
           SLOT_MATERIALISER_FUNCTION_NAME: !Sub "MediSlot-SlotMaterialiser-${Environment}"
       Events:
         DoctorProfileGet:
@@ -481,12 +510,6 @@ Resources:
           Properties:
             RestApiId: !Ref MediSlotApi
             Path: /doctors/me/photo-upload-url
-            Method: GET
-        ConsultationTypesGet:
-          Type: Api
-          Properties:
-            RestApiId: !Ref MediSlotApi
-            Path: /doctors/me/consultation-types
             Method: GET
         ConsultationTypesPost:
           Type: Api
@@ -548,41 +571,100 @@ Resources:
             RestApiId: !Ref MediSlotApi
             Path: /doctors/me/blackouts/{id}
             Method: DELETE
-        DoctorScheduleGet:
+        DoctorSlotPatch:
           Type: Api
           Properties:
             RestApiId: !Ref MediSlotApi
-            Path: /doctors/me/schedule
-            Method: GET
+            Path: /doctors/me/slots/{id}
+            Method: PATCH
         DoctorDashboardGet:
           Type: Api
           Properties:
             RestApiId: !Ref MediSlotApi
             Path: /doctors/me/dashboard
             Method: GET
+        DoctorPaymentsGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /doctors/me/payments
+            Method: GET
+        DoctorRefundsGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /doctors/me/refunds
+            Method: GET
+        DoctorAppointmentsGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /doctors/me/appointments
+            Method: GET
+
+  MediSlotBookingDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "MediSlot-Booking-${Environment}-dlq.fifo"
+      FifoQueue: true
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 360
+      MessageRetentionPeriod: 1209600
+
+  MediSlotBookingQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "MediSlot-Booking-${Environment}.fifo"
+      FifoQueue: true
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 360
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt MediSlotBookingDeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  MediSlotBookingQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref MediSlotBookingQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowPatientApiToEnqueueBookings
+            Effect: Allow
+            Principal:
+              AWS:
+                Fn::ImportValue:
+                  !Sub "MediSlot-PatientLambdaRoleArn-${Environment}"
+            Action: sqs:SendMessage
+            Resource: !GetAtt MediSlotBookingQueue.Arn
+
+  MediSlotBookingWorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/MediSlot-BookingWorker-${Environment}"
+      RetentionInDays: 14
 
   MediSlotPatientFunction:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "MediSlot-PatientApi-${Environment}"
-      Description: !Sub "MediSlot patient profile and discovery API (${Environment})."
+      FunctionName: !Sub "MediSlot-PatientFunction-${Environment}"
+      Description: !Sub "MediSlot patient dashboard API (${Environment})."
       CodeUri: ../../src/patient/
       Handler: handler.lambda_handler
       Timeout: 30
       MemorySize: 256
-      Tracing: Active
       Role:
         Fn::ImportValue:
           !Sub "MediSlot-PatientLambdaRoleArn-${Environment}"
       Environment:
         Variables:
-          PROFILE_PHOTOS_BUCKET:
-            Fn::ImportValue: !Sub "MediSlot-ProfilePhotosBucketName-${Environment}"
-          MAX_PAGE_SIZE: !Ref MaxDoctorPageSize
-          MAX_SLOT_RANGE_DAYS: !Ref MaxSlotRangeDays
-          SLOT_WINDOW_DAYS: !Ref SlotWindowDays
-          PROFILE_PHOTO_URL_TTL_SECONDS: !Ref ProfilePhotoUrlTtlSeconds
-          LOG_LEVEL: !Ref LogLevel
+          MEDISLOT_SERVICE: patient-api
+          BOOKING_QUEUE_URL: !Ref MediSlotBookingQueue
+          PROFILE_PHOTO_BUCKET:
+            Fn::ImportValue:
+              !Sub "MediSlot-ProfilePhotosBucketName-${Environment}"
       VpcConfig:
         SecurityGroupIds:
           - Fn::ImportValue:
@@ -599,112 +681,277 @@ Resources:
             RestApiId: !Ref MediSlotApi
             Path: /patients/me
             Method: GET
-        PatientProfilePut:
+        PatientProfilePatch:
           Type: Api
           Properties:
             RestApiId: !Ref MediSlotApi
             Path: /patients/me
-            Method: PUT
-            RequestModel:
-              Model: PatientProfile
-              Required: true
-              ValidateBody: true
-              ValidateParameters: true
+            Method: PATCH
         PatientProfileDelete:
           Type: Api
           Properties:
             RestApiId: !Ref MediSlotApi
             Path: /patients/me
             Method: DELETE
+        PatientDashboardGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/dashboard
+            Method: GET
         PatientDoctorSearchGet:
           Type: Api
           Properties:
             RestApiId: !Ref MediSlotApi
-            Path: /doctors
+            Path: /patients/doctors/search
             Method: GET
-            RequestParameters:
-              - method.request.querystring.page:
-                  Required: false
-              - method.request.querystring.page_size:
-                  Required: false
-              - method.request.querystring.sort:
-                  Required: false
-              - method.request.querystring.name:
-                  Required: false
-              - method.request.querystring.hospital:
-                  Required: false
-              - method.request.querystring.specialisation:
-                  Required: false
-              - method.request.querystring.city:
-                  Required: false
-              - method.request.header.X-Correlation-ID:
-                  Required: false
-            RequestModel:
-              Model: Empty
-              ValidateBody: false
-              ValidateParameters: true
-            Auth:
-              Authorizer: NONE
-        PatientDoctorOptionsGet:
+        PatientDoctorSearchOptionsGet:
           Type: Api
           Properties:
             RestApiId: !Ref MediSlotApi
-            Path: /doctors/options
+            Path: /patients/doctors/search-options
             Method: GET
-            Auth:
-              Authorizer: NONE
-        PatientDoctorProfileGet:
+        PatientAppointmentCreate:
           Type: Api
           Properties:
             RestApiId: !Ref MediSlotApi
-            Path: /doctors/{doctor_id}
-            Method: GET
-            RequestParameters:
-              - method.request.path.doctor_id:
-                  Required: true
-              - method.request.header.X-Correlation-ID:
-                  Required: false
-            RequestModel:
-              Model: Empty
-              ValidateBody: false
-              ValidateParameters: true
-            Auth:
-              Authorizer: NONE
-        PatientDoctorSlotsGet:
+            Path: /patients/me/appointments
+            Method: POST
+        PatientBookingRequestStatus:
           Type: Api
           Properties:
             RestApiId: !Ref MediSlotApi
-            Path: /doctors/{doctor_id}/slots
+            Path: /patients/me/booking-requests/{request_id}
             Method: GET
-            RequestParameters:
-              - method.request.path.doctor_id:
-                  Required: true
-              - method.request.querystring.from:
-                  Required: true
-              - method.request.querystring.to:
-                  Required: true
-              - method.request.querystring.consultationTypeId:
-                  Required: false
-              - method.request.header.X-Correlation-ID:
-                  Required: false
-            RequestModel:
-              Model: Empty
-              ValidateBody: false
-              ValidateParameters: true
+        PatientWaitlistGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/waitlists
+            Method: GET
+        PatientWaitlistJoin:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/waitlists
+            Method: POST
+        PatientWaitlistLeave:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/waitlists
+            Method: DELETE
+        PatientWaitlistAccept:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/waitlist-offers/{offer_id}/accept
+            Method: POST
+        PatientWaitlistDecline:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/waitlist-offers/{offer_id}/decline
+            Method: POST
+        PatientRefundPreview:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/appointments/{appointment_id}/refund-preview
+            Method: GET
 
-  # ==========================================================
-  # DAILY SLOT MATERIALISER
-  # ==========================================================
+  MediSlotBookingWorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "MediSlot-BookingWorkerRole-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+      Policies:
+        - PolicyName: !Sub "MediSlot-BookingWorkerLogs-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-BookingWorker-${Environment}"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-BookingWorker-${Environment}:*"
+        - PolicyName: !Sub "MediSlot-BookingWorkerTracing-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                Resource: "*"
+        - PolicyName: !Sub "MediSlot-BookingWorkerQueue-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource:
+                  - !GetAtt MediSlotBookingQueue.Arn
+                  - !GetAtt MediSlotBookingDeadLetterQueue.Arn
+        - PolicyName: !Sub "MediSlot-BookingWorkerDatabase-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DatabaseCredentialsParameterName}"
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "ssm.${AWS::Region}.${AWS::URLSuffix}"
+        - PolicyName: !Sub "MediSlot-BookingWorkerSlots-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:TransactWriteItems
+                Resource:
+                  Fn::ImportValue:
+                    !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+        - PolicyName: !Sub "MediSlot-BookingWorkerIdempotency-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:TransactWriteItems
+                Resource:
+                  Fn::ImportValue:
+                    !Sub "MediSlot-IdempotencyTableArn-${Environment}"
+        - PolicyName: !Sub "MediSlot-BookingWorkerPublishNotifications-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt MediSlotEventBus.Arn
+      Tags:
+        - Key: Name
+          Value: !Sub "MediSlot-BookingWorkerRole-${Environment}"
+        - Key: Project
+          Value: MediSlot
+        - Key: Environment
+          Value: !Ref Environment
 
-  MediSlotSlotMaterialiserFunction:
+  MediSlotBookingWorker:
     Type: AWS::Serverless::Function
     Properties:
-      FunctionName: !Sub "MediSlot-SlotMaterialiser-${Environment}"
-      Description: !Sub "Materializes the rolling MediSlot appointment window (${Environment})."
-      CodeUri: ../../src/slot_materialiser/
+      FunctionName: !Sub "MediSlot-BookingWorker-${Environment}"
+      Description: !Sub "Processes booking requests from the FIFO queue (${Environment})."
+      CodeUri: ../../src/booking_worker/
       Handler: handler.lambda_handler
-      Timeout: 900
+      Timeout: 60
       MemorySize: 512
+      Role: !GetAtt MediSlotBookingWorkerRole.Arn
+      VpcConfig:
+        SecurityGroupIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-LambdaSecurityGroupId-${Environment}"
+        SubnetIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet1Id-${Environment}"
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
+      Environment:
+        Variables:
+          MEDISLOT_SERVICE: booking
+          SLOTS_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-SlotsV2TableName-${Environment}"
+          IDEMPOTENCY_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-IdempotencyTableName-${Environment}"
+          EVENT_BUS_NAME: !Ref MediSlotEventBus
+      Events:
+        BookingQueue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt MediSlotBookingQueue.Arn
+            BatchSize: 1
+            ScalingConfig:
+              MaximumConcurrency: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  MediSlotBookingDlqProcessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/MediSlot-BookingDlqProcessor-${Environment}"
+      RetentionInDays: 14
+
+  MediSlotBookingDlqProcessor:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "MediSlot-BookingDlqProcessor-${Environment}"
+      CodeUri: ../../src/booking_worker/
+      Handler: dlq_handler.lambda_handler
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt MediSlotBookingWorkerRole.Arn
+      VpcConfig:
+        SecurityGroupIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-LambdaSecurityGroupId-${Environment}"
+        SubnetIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet1Id-${Environment}"
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
+      Environment:
+        Variables:
+          MEDISLOT_SERVICE: booking
+          SLOTS_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-SlotsV2TableName-${Environment}"
+          IDEMPOTENCY_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-IdempotencyTableName-${Environment}"
+      Events:
+        BookingDlq:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt MediSlotBookingDeadLetterQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  MediSlotAppointmentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "MediSlot-Appointment-${Environment}"
+      Description: !Sub "Owns appointment cancel, complete and no-show transitions (${Environment})."
+      CodeUri: ../../src/appointment/
+      Handler: handler.lambda_handler
+      Timeout: 30
+      MemorySize: 256
       Role:
         Fn::ImportValue:
           !Sub "MediSlot-ApiLambdaRoleArn-${Environment}"
@@ -719,9 +966,630 @@ Resources:
               !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
       Environment:
         Variables:
+          MEDISLOT_SERVICE: appointment
           SLOTS_TABLE:
             Fn::ImportValue:
-              !Sub "MediSlot-SlotsTableName-${Environment}"
+              !Sub "MediSlot-SlotsV2TableName-${Environment}"
+          REFUND_POLICY_PARAMETER_NAME: !Sub "/MediSlot/${Environment}/booking/refund-policy"
+          RESCHEDULE_STATE_MACHINE_ARN: !Ref MediSlotRescheduleStateMachine
+          EVENT_BUS_NAME: !Ref MediSlotEventBus
+          IDEMPOTENCY_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-IdempotencyTableName-${Environment}"
+      Events:
+        PatientReschedule:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/appointments/{appointment_id}/reschedule
+            Method: POST
+        PatientRescheduleStatus:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/reschedules/{reschedule_name}
+            Method: GET
+        PatientCancel:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /patients/me/appointments/{appointment_id}/cancel
+            Method: POST
+        DoctorCancel:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /doctors/me/appointments/{appointment_id}/cancel
+            Method: POST
+        DoctorComplete:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /doctors/me/appointments/{appointment_id}/complete
+            Method: POST
+        DoctorNoShow:
+          Type: Api
+          Properties:
+            RestApiId: !Ref MediSlotApi
+            Path: /doctors/me/appointments/{appointment_id}/no-show
+            Method: POST
+
+  MediSlotEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub "MediSlot-Events-${Environment}"
+
+  MediSlotNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "MediSlot-Notifications-${Environment}"
+      DisplayName: MediSlot appointment notifications
+
+  NotificationEventsDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "MediSlot-NotificationEvents-${Environment}-dlq"
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  NotificationEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "MediSlot-NotificationEvents-${Environment}"
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 360
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt NotificationEventsDlq.Arn
+        maxReceiveCount: 5
+
+  NotificationRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventBusName: !Ref MediSlotEventBus
+      EventPattern:
+        source:
+          - prefix: medislot.
+        detail-type:
+          - AppointmentBooked
+          - AppointmentCancelledByPatient
+          - AppointmentCancelledByDoctor
+          - AppointmentRescheduled
+          - AppointmentCompleted
+          - WaitlistOfferIssued
+          - WaitlistOfferExpired
+          - WaitlistOfferAccepted
+          - WaitlistJoined
+          - WaitlistRemoved
+          - AppointmentReminder24h
+          - AppointmentReminder2h
+          - AppointmentNoShow
+      Targets:
+        - Id: notification-queue
+          Arn: !GetAtt NotificationEventsQueue.Arn
+
+  NotificationEventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref NotificationEventsQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt NotificationEventsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt NotificationRule.Arn
+
+  # The waitlist promoter must handle one freed seat at a time, or two runs
+  # could offer the same seat to two patients. A FIFO queue with a single
+  # message group (set on the rule target) serialises it without reserved
+  # Lambda concurrency, which small accounts cannot allocate.
+  WaitlistEventsDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "MediSlot-WaitlistEvents-${Environment}-dlq.fifo"
+      FifoQueue: true
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  WaitlistEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "MediSlot-WaitlistEvents-${Environment}.fifo"
+      FifoQueue: true
+      ContentBasedDeduplication: true
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 360
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt WaitlistEventsDlq.Arn
+        maxReceiveCount: 5
+
+  WaitlistRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventBusName: !Ref MediSlotEventBus
+      EventPattern:
+        source:
+          - medislot.waitlist
+        detail-type:
+          - SlotSeatFreed
+          - WaitlistOfferExpired
+      Targets:
+        - Id: waitlist-queue
+          Arn: !GetAtt WaitlistEventsQueue.Arn
+          SqsParameters:
+            MessageGroupId: waitlist
+
+  WaitlistEventsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref WaitlistEventsQueue
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt WaitlistEventsQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt WaitlistRule.Arn
+
+  MediSlotWaitlistPromoter:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "MediSlot-WaitlistPromoter-${Environment}"
+      CodeUri: ../../src/waitlist_promoter/
+      Handler: handler.lambda_handler
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt MediSlotWaitlistPromoterRole.Arn
+      VpcConfig:
+        SecurityGroupIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-LambdaSecurityGroupId-${Environment}"
+        SubnetIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet1Id-${Environment}"
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
+      Environment:
+        Variables:
+          MEDISLOT_SERVICE: waitlist
+          WAITLIST_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-WaitlistTableName-${Environment}"
+          WAITLIST_OFFER_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-WaitlistOfferTableName-${Environment}"
+          SLOTS_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-SlotsV2TableName-${Environment}"
+          WAITLIST_HOLD_DURATION_PARAMETER_NAME: !Ref WaitlistHoldDurationParameter
+          EVENT_BUS_NAME: !Ref MediSlotEventBus
+      Events:
+        WaitlistEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt WaitlistEventsQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  MediSlotWaitlistSweeper:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "MediSlot-WaitlistSweeper-${Environment}"
+      CodeUri: ../../src/waitlist_sweeper/
+      Handler: handler.lambda_handler
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt MediSlotWaitlistSweeperRole.Arn
+      VpcConfig:
+        SecurityGroupIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-LambdaSecurityGroupId-${Environment}"
+        SubnetIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet1Id-${Environment}"
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
+      Environment:
+        Variables:
+          MEDISLOT_SERVICE: waitlist
+          WAITLIST_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-WaitlistTableName-${Environment}"
+          WAITLIST_OFFER_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-WaitlistOfferTableName-${Environment}"
+          SLOTS_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-SlotsV2TableName-${Environment}"
+          EVENT_BUS_NAME: !Ref MediSlotEventBus
+      Events:
+        EveryMinute:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(1 minute)
+
+  MediSlotWaitlistPromoterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "MediSlot-WaitlistPromoterRole-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
+      Policies:
+        - PolicyName: !Sub "MediSlot-WaitlistPromoterResources-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ConsumeWaitlistEvents
+                Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource: !GetAtt WaitlistEventsQueue.Arn
+              - Sid: ManageWaitlistQueue
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:DeleteItem
+                Resource:
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-WaitlistTableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-WaitlistTableArn-${Environment}"
+              - Sid: CreateWaitlistOffers
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:Query
+                Resource:
+                  Fn::ImportValue:
+                    !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
+              - Sid: ManageSlotHolds
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                Resource:
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+              - Sid: PublishWaitlistEvents
+                Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt MediSlotEventBus.Arn
+              - Sid: ReadWaitlistAndDatabaseParameters
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DatabaseCredentialsParameterName}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/MediSlot/${Environment}/waitlist/hold-seconds"
+              - Sid: DecryptDatabaseCredentials
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "ssm.${AWS::Region}.${AWS::URLSuffix}"
+
+  MediSlotWaitlistSweeperRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "MediSlot-WaitlistSweeperRole-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
+      Policies:
+        - PolicyName: !Sub "MediSlot-WaitlistSweeperResources-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ExpireWaitlistOffers
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:UpdateItem
+                Resource:
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-WaitlistOfferTableArn-${Environment}"
+              - Sid: PublishWaitlistEvents
+                Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt MediSlotEventBus.Arn
+
+  MediSlotNotificationDispatcherLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/MediSlot-NotificationDispatcher-${Environment}"
+      RetentionInDays: 14
+
+  MediSlotNotificationDispatcherRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "MediSlot-NotificationDispatcherRole-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "MediSlot-NotificationDispatcherLogs-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-NotificationDispatcher-${Environment}"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/MediSlot-NotificationDispatcher-${Environment}:*"
+        - PolicyName: !Sub "MediSlot-NotificationDispatcherTracing-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                Resource: "*"
+        - PolicyName: !Sub "MediSlot-NotificationDispatcherQueue-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                  - sqs:ChangeMessageVisibility
+                Resource: !GetAtt NotificationEventsQueue.Arn
+        - PolicyName: !Sub "MediSlot-NotificationDispatcherTable-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                Resource:
+                  Fn::ImportValue:
+                    !Sub "MediSlot-NotificationsTableArn-${Environment}"
+        - PolicyName: !Sub "MediSlot-NotificationDispatcherSNS-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref MediSlotNotificationTopic
+
+  MediSlotNotificationDispatcher:
+    Type: AWS::Serverless::Function
+    DependsOn:
+      - MediSlotNotificationDispatcherLogGroup
+    Properties:
+      FunctionName: !Sub "MediSlot-NotificationDispatcher-${Environment}"
+      Description: !Sub "Persists and delivers queued patient and doctor email notifications (${Environment})."
+      CodeUri: ../../src/notification_dispatcher/
+      Handler: handler.lambda_handler
+      Timeout: 60
+      MemorySize: 256
+      Role: !GetAtt MediSlotNotificationDispatcherRole.Arn
+      Environment:
+        Variables:
+          MEDISLOT_SERVICE: notification
+          NOTIFICATIONS_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-NotificationsTableName-${Environment}"
+          SNS_NOTIFICATION_TOPIC_ARN: !Ref MediSlotNotificationTopic
+      Events:
+        NotificationQueue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt NotificationEventsQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  # ==========================================================
+  # RESCHEDULE SAGA
+  # ==========================================================
+
+  MediSlotRescheduleFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "MediSlot-Reschedule-${Environment}"
+      CodeUri: ../../src/reschedule/
+      Handler: handler.lambda_handler
+      Timeout: 60
+      MemorySize: 256
+      Role:
+        Fn::ImportValue:
+          !Sub "MediSlot-ApiLambdaRoleArn-${Environment}"
+      VpcConfig:
+        SecurityGroupIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-LambdaSecurityGroupId-${Environment}"
+        SubnetIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet1Id-${Environment}"
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
+      Environment:
+        Variables:
+          MEDISLOT_SERVICE: reschedule
+          ENABLE_FAULT_INJECTION: !Ref EnableFaultInjection
+          SLOTS_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-SlotsV2TableName-${Environment}"
+          WAITLIST_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-WaitlistTableName-${Environment}"
+          WAITLIST_OFFER_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-WaitlistOfferTableName-${Environment}"
+          EVENT_BUS_NAME: !Ref MediSlotEventBus
+
+  MediSlotRescheduleStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "MediSlot-Reschedule-${Environment}"
+      Type: STANDARD
+      Tracing:
+        Enabled: true
+      DefinitionUri: ../../statemachine/reschedule.asl.json
+      DefinitionSubstitutions:
+        RescheduleFunctionArn: !GetAtt MediSlotRescheduleFunction.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref MediSlotRescheduleFunction
+
+  MediSlotReminderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "MediSlot-Reminder-${Environment}"
+      CodeUri: ../../src/reminder/
+      Handler: handler.lambda_handler
+      Timeout: 120
+      MemorySize: 256
+      Role:
+        Fn::ImportValue:
+          !Sub "MediSlot-ApiLambdaRoleArn-${Environment}"
+      VpcConfig:
+        SecurityGroupIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-LambdaSecurityGroupId-${Environment}"
+        SubnetIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet1Id-${Environment}"
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
+      Environment:
+        Variables:
+          MEDISLOT_SERVICE: reminder
+          EVENT_BUS_NAME: !Ref MediSlotEventBus
+      Events:
+        Every15Minutes:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(15 minutes)
+
+  MediSlotSlotMaterialiserRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "MediSlot-SlotMaterialiserRole-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
+      Policies:
+        - PolicyName: !Sub "MediSlot-SlotMaterialiser-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReconcileSlots
+                Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                Resource:
+                  - Fn::ImportValue:
+                      !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+                  - Fn::Sub:
+                      - "${TableArn}/index/*"
+                      - TableArn:
+                          Fn::ImportValue:
+                            !Sub "MediSlot-SlotsV2TableArn-${Environment}"
+              - Sid: ReadDatabaseCredentials
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DatabaseCredentialsParameterName}"
+              - Sid: DecryptDatabaseCredentials
+                Effect: Allow
+                Action: kms:Decrypt
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "ssm.${AWS::Region}.${AWS::URLSuffix}"
+
+  MediSlotSlotMaterialiserFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "MediSlot-SlotMaterialiser-${Environment}"
+      Description: !Sub "Materializes the rolling MediSlot appointment window (${Environment})."
+      CodeUri: ../../src/slot_materialiser/
+      Handler: handler.lambda_handler
+      Timeout: 900
+      MemorySize: 512
+      Role: !GetAtt MediSlotSlotMaterialiserRole.Arn
+      VpcConfig:
+        SecurityGroupIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-LambdaSecurityGroupId-${Environment}"
+        SubnetIds:
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet1Id-${Environment}"
+          - Fn::ImportValue:
+              !Sub "MediSlot-PrivateSubnet2Id-${Environment}"
+      Environment:
+        Variables:
+          MEDISLOT_SERVICE: slots
+          SLOTS_TABLE:
+            Fn::ImportValue:
+              !Sub "MediSlot-SlotsV2TableName-${Environment}"
+      Events:
+        DailyRun:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(30 18 * * ? *)
+            Input: '{}'
 
 # ============================================================
 # OUTPUTS

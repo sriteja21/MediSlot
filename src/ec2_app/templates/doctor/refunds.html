@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+
+{% block title %}Refunds | MediSlot{% endblock %}
+
+{% block content %}
+<div class="app-wrapper">
+  {% include "doctor/_sidebar.html" %}
+
+  <main class="main-content">
+    <div class="page-header">
+      <div>
+        <h1 class="page-title">Refunds</h1>
+        <p class="page-subtitle">Money owed back to patients for cancelled visits.</p>
+      </div>
+      <button type="button" class="btn btn-secondary btn-sm" id="refreshRefunds">Refresh</button>
+    </div>
+
+    <div id="refundsError" class="page-alert" hidden></div>
+
+    <div class="stats-grid">
+      <div class="stat-card tone-warning"><div class="stat-label">Pending</div><div class="stat-value" id="totalPending">—</div><div class="stat-sub" id="countPending"></div></div>
+      <div class="stat-card"><div class="stat-label">All refunds</div><div class="stat-value" id="totalAll">—</div><div class="stat-sub" id="countAll"></div></div>
+    </div>
+
+    <div id="refundsLoading" class="loading-container"><div class="spinner spinner-lg"></div></div>
+    <div id="refundsTableContainer" class="table-container" hidden>
+      <table class="table">
+        <thead><tr><th>Visit</th><th>Patient</th><th>Cancelled by</th><th class="num">Paid</th><th class="num">Refund</th><th>Status</th></tr></thead>
+        <tbody id="refundsTableBody"></tbody>
+      </table>
+    </div>
+    <div id="refundsEmpty" class="empty-state" hidden>
+      <div class="empty-title">No refunds</div>
+      <p class="empty-desc">Refunds are recorded when a paid visit is cancelled.</p>
+    </div>
+  </main>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const doctorTimeZone = {{ doctor_timezone|tojson }};
+  const esc = MediSlotText.escape;
+
+  document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('refreshRefunds').addEventListener('click', loadRefunds);
+    loadRefunds();
+  });
+
+  async function loadRefunds() {
+    document.getElementById('refundsLoading').hidden = false;
+    document.getElementById('refundsError').hidden = true;
+    try {
+      const response = await fetch('/api/doctor/refunds');
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.message || result.error || 'Could not load refunds.');
+      render(result.refunds || []);
+    } catch (error) {
+      MediSlotPageAlert.show('refundsError', error.message, 'danger');
+    } finally {
+      document.getElementById('refundsLoading').hidden = true;
+    }
+  }
+
+  function render(refunds) {
+    const sum = list => list.reduce((total, r) => total + Number(r.refund_amount || 0), 0);
+    const pending = refunds.filter(r => r.refund_status === 'PENDING');
+    document.getElementById('totalPending').textContent = MediSlotMoney.formatINR(sum(pending), 0);
+    document.getElementById('countPending').textContent = `${pending.length} to settle`;
+    document.getElementById('totalAll').textContent = MediSlotMoney.formatINR(sum(refunds), 0);
+    document.getElementById('countAll').textContent = `${refunds.length} recorded`;
+
+    const by = { CANCELLED_BY_PATIENT: 'Patient', CANCELLED_BY_DOCTOR: 'You', NO_SHOW: 'Missed visit' };
+    document.getElementById('refundsTableBody').innerHTML = refunds.map((refund, index) => `
+      <tr data-row="${index}" tabindex="0">
+        <td><strong>${esc(MediSlotTime.formatShort(refund.appointment_time, doctorTimeZone))}</strong>
+          <small>${esc(MediSlotText.kind(refund.consultation_type_name))}</small></td>
+        <td>${esc(refund.patient_name || 'Patient')}</td>
+        <td>${esc(by[refund.appointment_status] || '—')}</td>
+        <td class="num">${MediSlotMoney.formatINR(refund.payment_amount || 0, 0)}</td>
+        <td class="num"><strong>${MediSlotMoney.formatINR(refund.refund_amount || 0, 0)}</strong></td>
+        <td>${MediSlotStatus.badgeHtml('REFUND', refund.refund_status)}</td>
+      </tr>`).join('');
+    document.querySelectorAll('#refundsTableBody tr[data-row]').forEach(tr => {
+      const refund = refunds[tr.dataset.row];
+      const open = () => MediSlotDialog.details({
+        title: 'Refund',
+        subtitle: `${refund.patient_name || 'Patient'} · ${MediSlotTime.formatShort(refund.appointment_time, doctorTimeZone)}`,
+        rows: [
+          ['Visit', MediSlotText.kind(refund.consultation_type_name)],
+          ['Cancelled by', by[refund.appointment_status] || '—'],
+          ['Paid', MediSlotMoney.formatINR(refund.payment_amount || 0, 0)],
+          ['Refund', MediSlotMoney.formatINR(refund.refund_amount || 0, 0)],
+          ['Status', MediSlotStatus.badge('REFUND', refund.refund_status)],
+          ['Recorded', MediSlotTime.formatShort(refund.created_at, doctorTimeZone)],
+        ],
+        note: refund.refund_status === 'PENDING' ? 'This refund has not been paid back to the patient yet.' : '',
+      });
+      tr.addEventListener('click', open);
+      tr.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(); }
+      });
+    });
+    document.getElementById('refundsTableContainer').hidden = refunds.length === 0;
+    document.getElementById('refundsEmpty').hidden = refunds.length > 0;
+  }
+</script>
+{% endblock %}

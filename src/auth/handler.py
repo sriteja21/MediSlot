@@ -22,13 +22,13 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
 import time
 import uuid
 from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Any
  
 import boto3
@@ -38,47 +38,15 @@ import pymysql
 from botocore.exceptions import ClientError
  
 from shared.database import execute_query, get_database_connection
-from shared.logging_utils import (
-    current_correlation_id,
-    extract_field_names,
-    get_correlation_id as shared_get_correlation_id,
-    get_logger,
-    log_exception,
-    log_info,
-    log_warning,
-    reset_correlation_id,
-    set_correlation_id,
-)
+from shared.observability import instrument, record
  
  
 # ============================================================
 # LOGGING
 # ============================================================
  
-logger = get_logger("auth")
-
-_AUTH_VALIDATION_FIELDS = {
-    "address",
-    "city",
-    "date_of_birth",
-    "emergency_contact_name",
-    "emergency_contact_phone",
-    "email",
-    "experience_years",
-    "full_name",
-    "gender",
-    "hospital_id",
-    "last_name",
-    "license_number",
-    "licence_number",
-    "password",
-    "phone",
-    "refresh_token",
-    "role",
-    "specialisation_id",
-    "specialisation_ids",
-    "timezone",
-}
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
  
  
 # ============================================================
@@ -142,7 +110,6 @@ def response(
             "Content-Type": "application/json",
             "Cache-Control": "no-store",
             "Pragma": "no-cache",
-            "X-Correlation-ID": current_correlation_id() or "",
         },
         "body": json.dumps(body, default=str),
     }
@@ -221,7 +188,11 @@ def get_header(
  
 def get_correlation_id(event: dict[str, Any]) -> str:
     """Get a request identifier for structured log correlation."""
-    return shared_get_correlation_id(event)
+ 
+    return (
+        event.get("requestContext", {}).get("requestId")
+        or str(uuid.uuid4())
+    )
  
  
 # ============================================================
@@ -419,36 +390,20 @@ def validate_patient_profile(body: dict[str, Any]) -> dict[str, Any]:
             emergency_phone,
             "emergency_contact_phone",
         )
-
-    patient_phone = (
-        validate_phone(body.get("phone"), "phone")
-        if body.get("phone") not in (None, "")
-        else None
-    )
-    emergency_name = optional_text(
-        body,
-        "emergency_contact_name",
-        150,
-    )
-    if bool(emergency_name) != bool(emergency_phone):
-        raise ValueError(
-            "emergency_contact_name and emergency_contact_phone must both be provided or both be empty."
-        )
-    if (
-        patient_phone
-        and emergency_phone
-        and re.sub(r"\D", "", patient_phone)
-        == re.sub(r"\D", "", emergency_phone)
-    ):
-        raise ValueError(
-            "phone and emergency_contact_phone must be different."
-        )
-
+ 
     return {
         "date_of_birth": dob.isoformat(),
         "gender": normalized_gender,
-        "phone": patient_phone,
-        "emergency_contact_name": emergency_name,
+        "phone": (
+            validate_phone(body.get("phone"), "phone")
+            if body.get("phone") not in (None, "")
+            else None
+        ),
+        "emergency_contact_name": optional_text(
+            body,
+            "emergency_contact_name",
+            150,
+        ),
         "emergency_contact_phone": emergency_phone,
     }
  
@@ -457,11 +412,6 @@ def validate_doctor_profile(body: dict[str, Any]) -> dict[str, Any]:
     """Validate the doctor-specific registration fields."""
  
     licence_number = required_text(body, "licence_number", 50)
-    if not re.fullmatch(r"MCI-\d{5}", licence_number, re.IGNORECASE):
-        raise ValueError(
-            "licence_number must use the format MCI-12345."
-        )
-    licence_number = licence_number.upper()
  
     specialisation_ids = body.get("specialisation_ids")
     if specialisation_ids is None:
@@ -867,6 +817,47 @@ def get_connection():
     """Create a database connection using the shared database helper."""
  
     return get_database_connection()
+
+
+def _subscribe_email_notifications(user_id: str, email: str) -> None:
+    topic_arn = os.environ.get("SNS_NOTIFICATION_TOPIC_ARN", "").strip()
+    if not topic_arn:
+        raise RuntimeError("SNS_NOTIFICATION_TOPIC_ARN is not configured.")
+    sns = boto3.client("sns", region_name=os.environ.get("AWS_REGION", "ap-south-1"))
+    filter_policy = json.dumps({"user_id": [str(user_id)]})
+
+    # A subscription without a filter policy receives every user's emails.
+    # Subscribe() refuses to change an existing subscription's attributes, so
+    # first find this email's confirmed subscriptions and enforce the filter.
+    existing = []
+    for page in sns.get_paginator("list_subscriptions_by_topic").paginate(TopicArn=topic_arn):
+        existing += [
+            sub["SubscriptionArn"] for sub in page.get("Subscriptions", [])
+            if sub.get("Protocol") == "email"
+            and str(sub.get("Endpoint", "")).lower() == email.lower()
+            and str(sub.get("SubscriptionArn", "")).startswith("arn:")
+        ]
+    if not existing:
+        response = sns.subscribe(
+            TopicArn=topic_arn,
+            Protocol="email",
+            Endpoint=email,
+            Attributes={"FilterPolicy": filter_policy, "FilterPolicyScope": "MessageAttributes"},
+            ReturnSubscriptionArn=True,
+        )
+        arn = str(response.get("SubscriptionArn") or "")
+        existing = [arn] if arn.startswith("arn:") else []
+    for subscription_arn in existing:
+        sns.set_subscription_attributes(
+            SubscriptionArn=subscription_arn,
+            AttributeName="FilterPolicyScope",
+            AttributeValue="MessageAttributes",
+        )
+        sns.set_subscription_attributes(
+            SubscriptionArn=subscription_arn,
+            AttributeName="FilterPolicy",
+            AttributeValue=filter_policy,
+        )
  
  
 # ============================================================
@@ -999,6 +990,12 @@ def register_user(
                 )
  
         connection.commit()
+
+        try:
+            _subscribe_email_notifications(user_id, email)
+        except Exception:
+            # Registration is committed already; SNS confirmation is a separate step.
+            logger.exception("Account created but SNS email subscription could not be started. user_id=%s", user_id)
  
         logger.info(
             "User registration succeeded. role=%s user_id=%s",
@@ -1088,6 +1085,31 @@ def get_registration_options() -> dict[str, Any]:
 # ============================================================
  
 def login_user(
+    body: dict[str, Any],
+    expected_role: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Authenticate and count the outcome: 200 is a success, 401 a failure."""
+    result = _authenticate(body, expected_role, correlation_id)
+    if result.get("statusCode") == 200:
+        record("LoginSuccesses")
+        user = result.get("body", {}).get("user") or {}
+        user_id = str(user.get("user_id") or "")
+        email = str(user.get("email") or "")
+        if user_id and email:
+            try:
+                _subscribe_email_notifications(user_id, email)
+            except Exception:
+                logger.exception(
+                    "Could not synchronize notification subscription filter. user_id=%s",
+                    user_id,
+                )
+    elif result.get("statusCode") == 401:
+        record("LoginFailures")
+    return result
+
+
+def _authenticate(
     body: dict[str, Any],
     expected_role: str | None = None,
     correlation_id: str | None = None,
@@ -1183,13 +1205,9 @@ def login_user(
     finally:
         connection.close()
  
-    log_info(
-        "authentication_login_succeeded",
-        "Authentication login succeeded",
-        correlation_id,
-        role=role,
-        user_id=user_id,
-        duration_ms=int((time.perf_counter() - login_started) * 1000),
+    logger.info(
+        "Login succeeded. role=%s user_id=%s correlation_id=%s total_duration_ms=%d",
+        role, user_id, correlation_id, int((time.perf_counter() - login_started) * 1000),
     )
     return {
         "statusCode": 200,
@@ -1398,11 +1416,53 @@ def logout_session(
     }
  
  
+def change_password(
+    event: dict[str, Any],
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    """Change the signed-in user's password after checking the current one."""
+
+    try:
+        claims = decode_access_token(get_bearer_token(event))
+    except (ValueError, jwt.InvalidTokenError):
+        return {"statusCode": 401, "body": {"message": "Please sign in again."}}
+
+    current = body.get("current_password")
+    if not isinstance(current, str) or not current:
+        raise ValueError("Enter your current password.")
+    new_password = validate_password(body.get("new_password"))
+    if new_password == current:
+        raise ValueError("The new password must be different from the current one.")
+
+    connection = get_database_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT password_hash FROM users WHERE user_id = %s AND is_active = 1 LIMIT 1",
+                (claims["sub"],),
+            )
+            row = cursor.fetchone()
+            stored = (row.get("password_hash") if isinstance(row, dict) else row[0]) if row else None
+            if not stored or not verify_password(current, stored):
+                return {"statusCode": 400, "body": {"message": "Your current password is not correct."}}
+            cursor.execute(
+                "UPDATE users SET password_hash = %s WHERE user_id = %s",
+                (hash_password(new_password), claims["sub"]),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    logger.info("Password changed. user_id=%s", claims["sub"])
+    return {"statusCode": 200, "body": {"message": "Your password has been changed."}}
+
+
 # ============================================================
 # ROUTER
 # ============================================================
  
-def _handle_auth_request(
+@instrument
+def lambda_handler(
     event: dict[str, Any],
     context: Any,
 ) -> dict[str, Any]:
@@ -1449,7 +1509,10 @@ def _handle_auth_request(
  
         elif method == "POST" and path == "/auth/logout":
             result = logout_session(event, body)
- 
+
+        elif method == "POST" and path == "/auth/change-password":
+            result = change_password(event, body)
+
         else:
             result = {
                 "statusCode": 404,
@@ -1458,20 +1521,21 @@ def _handle_auth_request(
                 },
             }
  
+        logger.info(
+            "Authentication request completed.",
+            extra={"method": method, "path": path, "status_code": result["statusCode"]},
+        )
         return response(
             result["statusCode"],
             result["body"],
         )
  
     except ValueError as exc:
-        log_warning(
-            "auth_validation_failed",
-            "Authentication request validation failed",
-            current_correlation_id(),
-            http_status=400,
-            field_names=extract_field_names(
-                str(exc), _AUTH_VALIDATION_FIELDS
-            ),
+        logger.info(
+            "Authentication request validation failed. "
+            "correlation_id=%s reason=%s",
+            correlation_id,
+            str(exc),
         )
  
         return response(
@@ -1509,82 +1573,6 @@ def _handle_auth_request(
             500,
             {
                 "message": "An unexpected authentication error occurred.",
+                "correlation_id": correlation_id,
             },
         )
-
-
-def lambda_handler(
-    event: dict[str, Any] | None,
-    context: Any = None,
-) -> dict[str, Any]:
-    """Log the request lifecycle and return only generic unexpected errors."""
-    event = event if isinstance(event, dict) else {}
-    correlation_id = shared_get_correlation_id(event, context)
-    token = set_correlation_id(correlation_id)
-    started = time.perf_counter()
-    try:
-        method = get_http_method(event)
-    except (AttributeError, TypeError):
-        method = "UNKNOWN"
-    request_context = event.get("requestContext")
-    if not isinstance(request_context, dict):
-        request_context = {}
-    http_context = request_context.get("http")
-    if not isinstance(http_context, dict):
-        http_context = {}
-    route = (
-        event.get("resource")
-        or event.get("routeKey")
-        or http_context.get("routeKey")
-        or "/auth"
-    )
-    log_info(
-        "auth_request_started",
-        "Authentication request started",
-        correlation_id,
-        method=method,
-        route=route,
-    )
-    try:
-        result = _handle_auth_request(event, context)
-    except Exception as exc:
-        log_exception(
-            "auth_request_failed",
-            "Authentication request failed unexpectedly",
-            correlation_id,
-            error_type=type(exc).__name__,
-            error_message="Internal request failure",
-        )
-        result = response(
-            500,
-            {"message": "An unexpected error occurred."},
-        )
-
-    status = int(result.get("statusCode", 500))
-    duration_ms = int((time.perf_counter() - started) * 1000)
-    if status in {401, 403, 404, 409}:
-        log_warning(
-            "auth_request_rejected",
-            "Authentication request was rejected",
-            correlation_id,
-            http_status=status,
-            duration_ms=duration_ms,
-        )
-    if status >= 500:
-        log_error(
-            "auth_request_failed",
-            "Authentication request failed unexpectedly",
-            correlation_id,
-            http_status=status,
-            duration_ms=duration_ms,
-            error_message="Internal request failure",
-        )
-    log_info(
-        "auth_request_finished",
-        "Authentication request finished",
-        correlation_id,
-        http_status=status,
-        duration_ms=duration_ms,
-    )
-    reset_correlation_id(token)
-    return result

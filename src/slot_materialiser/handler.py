@@ -3,37 +3,29 @@ MediSlot Slot Materialiser Lambda
 
 Generates appointment slots for the rolling 30-day window [tomorrow, today + 30 days]
 based on active availability patterns and consultation types, excluding blackout dates.
-Slots are written idempotently with the DynamoDB key (doctor_id, slot_sk).
+Slots are written idempotently into DynamoDB with a conditional slot-key write.
 """
 
+import logging
 import os
-import sys
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-# Ensure src root is in sys.path so shared imports work
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
 import boto3
-from boto3.dynamodb.conditions import Attr, Key
+from boto3.dynamodb.conditions import Attr
 from botocore.exceptions import ClientError
 
 from shared.database import execute_query
-from shared.logging_utils import (
-    get_correlation_id,
-    get_logger,
-    log_exception,
-    log_info,
-    reset_correlation_id,
-    set_correlation_id,
-)
+from shared.slots import query_doctor_slots, slot_sort_key, to_utc_datetime
+from shared.observability import instrument, record
 
 # ============================================================
 # LOGGING & CONFIGURATION
 # ============================================================
 
-logger = get_logger("slot_materialiser")
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
 
 AWS_REGION = os.environ.get("AWS_REGION", "ap-south-1")
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "dev")
@@ -84,49 +76,16 @@ def time_ranges_overlap(start_a: time, end_a: time, start_b: time, end_b: time) 
     return start_a < end_b and start_b < end_a
 
 
-def to_utc_datetime(value: Any) -> datetime:
-    """Normalize a DynamoDB ISO timestamp to an aware UTC datetime."""
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
-    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
-
-
-def query_doctor_slots(
-    doctor_id: str,
-    utc_start: datetime,
-    utc_end: datetime,
-) -> list[dict[str, Any]]:
-    """Return every slot for a doctor in a UTC time range."""
-    start_epoch = int(utc_start.timestamp())
-    end_epoch = int((utc_end - timedelta(seconds=1)).timestamp())
-    query_args: dict[str, Any] = {
-        "KeyConditionExpression": (
-            Key("doctor_id").eq(doctor_id)
-            & Key("slot_sk").between(
-                f"{start_epoch}#",
-                f"{end_epoch}#\uffff",
-            )
-        ),
-    }
-    slots: list[dict[str, Any]] = []
-    while True:
-        result = slots_table.query(**query_args)
-        slots.extend(result.get("Items", []))
-        last_key = result.get("LastEvaluatedKey")
-        if not last_key:
-            return slots
-        query_args["ExclusiveStartKey"] = last_key
-
-
 def update_unbooked_slot(
-    doctor_id: str,
-    slot_sk: str,
+    slot: dict[str, Any],
     *,
     is_active: bool,
     is_blocked: bool,
     inactive_reason: str,
     capacity: int | None = None,
+    booked_count: int | None = None,
+    held_count: int | None = None,
+    doctor_inactive: bool | None = None,
     end_time: str | None = None,
 ) -> bool:
     """Update a slot only if it has no booked seats."""
@@ -146,15 +105,28 @@ def update_unbooked_slot(
         expressions.append("#capacity = :capacity")
         attribute_names["#capacity"] = "capacity"
         values[":capacity"] = capacity
+    if booked_count is not None:
+        expressions.append("booked_count = :booked_count")
+        values[":booked_count"] = booked_count
+    if held_count is not None:
+        expressions.append("held_count = :held_count")
+        values[":held_count"] = held_count
+    if doctor_inactive is not None:
+        expressions.append("doctor_inactive = :doctor_inactive")
+        values[":doctor_inactive"] = doctor_inactive
     if end_time is not None:
         expressions.append("end_time = :end_time")
         values[":end_time"] = end_time
 
     update_args: dict[str, Any] = {
-        "Key": {"doctor_id": doctor_id, "slot_sk": slot_sk},
+        "Key": {
+            "doctor_id": str(slot["doctor_id"]),
+            "slot_sk": str(slot.get("slot_sk") or slot_sort_key(str(slot["slot_id"]))),
+        },
         "UpdateExpression": "SET " + ", ".join(expressions),
         "ConditionExpression": (
-            "attribute_not_exists(booked_count) OR booked_count = :zero"
+            "(attribute_not_exists(booked_count) OR booked_count = :zero) "
+            "AND (attribute_not_exists(held_count) OR held_count = :zero)"
         ),
         "ExpressionAttributeValues": values,
     }
@@ -174,7 +146,8 @@ def update_unbooked_slot(
 # HANDLER
 # ============================================================
 
-def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
+@instrument
+def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """
     Main Lambda entrypoint.
 
@@ -184,9 +157,13 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
          slots inactive instead of omitting them.
      3. Reconcile existing slots in the same window, changing only unbooked items.
     """
+    logger.info("Starting slot materialisation run. table=%s environment=%s", SLOTS_TABLE_NAME, ENVIRONMENT)
+
     now_utc = datetime.now(timezone.utc)
     fallback_start_date = now_utc.date() + timedelta(days=1)
     fallback_end_date = now_utc.date() + timedelta(days=30)
+
+    doctor_filter = str((event or {}).get("doctor_id") or "").strip()
 
     # Query doctors separately so doctors with no remaining patterns are reconciled.
     doctors = execute_query(
@@ -195,7 +172,9 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
         FROM doctors d
         JOIN users u ON u.user_id = d.user_id
         WHERE u.is_active = TRUE
-        """
+          AND (%s = '' OR d.doctor_id = %s)
+        """,
+        (doctor_filter, doctor_filter),
     )
     query_patterns = """
         SELECT
@@ -213,9 +192,12 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
         JOIN consultation_catalog catalog
             ON catalog.consultation_type_id = ct.catalog_type_id
         WHERE ap.is_active = TRUE AND ct.is_active = TRUE
+          AND (%s = '' OR ct.doctor_id = %s)
         ORDER BY ct.doctor_id, ap.day_of_week, ap.start_time
     """
-    patterns = execute_query(query_patterns)
+    patterns = execute_query(query_patterns, (doctor_filter, doctor_filter))
+    logger.info("Retrieved %d active availability patterns from database", len(patterns))
+
     # Group patterns by doctor_id
     doctor_patterns: dict[str, list[dict[str, Any]]] = {}
     for p in patterns:
@@ -227,13 +209,12 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
     ] = {}
     window_start_dates: list[date] = []
     window_end_dates: list[date] = []
-    invalid_timezone_count = 0
     for doctor in doctors:
         doc_id = str(doctor["doctor_id"])
         try:
             doctor_timezone = ZoneInfo(str(doctor.get("timezone") or "UTC"))
         except Exception:
-            invalid_timezone_count += 1
+            logger.exception("Invalid timezone for doctor %s; skipping doctor", doc_id)
             continue
 
         local_today = now_utc.astimezone(doctor_timezone).date()
@@ -270,9 +251,14 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
             },
         }
 
-
     window_start = min(window_start_dates, default=fallback_start_date)
     window_end = max(window_end_dates, default=fallback_end_date)
+    logger.info(
+        "Materialisation local-date range across doctors: %s to %s (inclusive)",
+        window_start.isoformat(),
+        window_end.isoformat(),
+    )
+
     # 2. Query blackout ranges for these doctors within the window
     doctor_ids = list(doctor_windows.keys())
     if not doctor_ids:
@@ -325,10 +311,64 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
         if d_id in blackouts_by_doctor:
             blackouts_by_doctor[d_id].append((blackout_start, blackout_end))
 
+    logger.info("Retrieved %d blackout date entries for active doctors in window", len(blackout_rows))
+
+    booking_rows = execute_query(
+        f"""
+        SELECT ct.doctor_id, a.consultation_type_id, a.appointment_datetime,
+               catalog.duration_minutes
+        FROM appointments a
+        JOIN consultation_types ct
+          ON ct.consultation_type_id = a.consultation_type_id
+        JOIN consultation_catalog catalog
+          ON catalog.consultation_type_id = ct.catalog_type_id
+        WHERE ct.doctor_id IN ({format_strings})
+          AND a.appointment_datetime >= %s
+          AND a.appointment_datetime < %s
+          AND a.appointment_status IN ('PENDING', 'CONFIRMED')
+        """,
+        tuple(doctor_ids) + (
+            window_start_utc.replace(tzinfo=None),
+            window_end_utc.replace(tzinfo=None),
+        ),
+    )
+    booked_counts: dict[tuple[str, str], int] = {}
+    booked_ranges_from_rds: dict[str, list[tuple[str, datetime, datetime]]] = {
+        doctor_id: [] for doctor_id in doctor_ids
+    }
+    for row in booking_rows:
+        doctor_id = str(row["doctor_id"])
+        consultation_type_id = str(row["consultation_type_id"])
+        start = row["appointment_datetime"]
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        else:
+            start = start.astimezone(timezone.utc)
+        slot_id = f"{consultation_type_id}#{int(start.timestamp())}"
+        booked_counts[(doctor_id, slot_id)] = (
+            booked_counts.get((doctor_id, slot_id), 0) + 1
+        )
+        booked_ranges_from_rds[doctor_id].append(
+            (
+                slot_id,
+                start,
+                start + timedelta(minutes=int(row["duration_minutes"])),
+            )
+        )
+    logger.info(
+        "Retrieved %d active appointments for slot inventory reconciliation",
+        len(booking_rows),
+    )
+
     existing_by_doctor: dict[str, dict[str, dict[str, Any]]] = {}
     booked_ranges_by_doctor: dict[str, list[tuple[str, datetime, datetime]]] = {}
     for doc_id, (_, _, utc_start, utc_end) in doctor_windows.items():
-        existing_slots = query_doctor_slots(doc_id, utc_start, utc_end)
+        existing_slots = query_doctor_slots(
+            doc_id,
+            utc_start,
+            utc_end,
+            table=slots_table,
+        )
         existing_by_doctor[doc_id] = {
             str(item["slot_id"]): item for item in existing_slots
         }
@@ -343,13 +383,15 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
                     to_utc_datetime(item["end_time"]),
                 )
             )
+        booked_ranges_by_doctor[doc_id].extend(
+            booked_ranges_from_rds.get(doc_id, [])
+        )
 
     total_generated = 0
+    seats_opened = 0
     total_updated = 0
     total_deactivated = 0
     total_skipped = 0
-    overlap_count = 0
-    invalid_pattern_count = 0
     generated_day_ranges: dict[tuple[str, date], list[tuple[datetime, datetime]]] = {}
     desired_slots: dict[str, dict[str, Any]] = {}
 
@@ -366,14 +408,19 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
             consultation_type_id = str(p["consultation_type_id"])
 
             if duration_minutes <= 0:
-                invalid_pattern_count += 1
+                logger.warning(
+                    "Invalid duration_minutes (%d) for consultation type %s; skipping pattern %s",
+                    duration_minutes,
+                    consultation_type_id,
+                    p["pattern_id"],
+                )
                 continue
 
             try:
                 start_t = to_time_object(p["start_local_time"])
                 end_t = to_time_object(p["end_local_time"])
-            except Exception:
-                invalid_pattern_count += 1
+            except Exception as e:
+                logger.error("Failed to parse pattern times for pattern %s: %s", p["pattern_id"], e)
                 continue
 
             step = timedelta(minutes=duration_minutes)
@@ -390,8 +437,16 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
                 for existing_start, existing_end in day_ranges:
                     if time_ranges_overlap(pattern_start.time(), pattern_end.time(), existing_start.time(), existing_end.time()):
+                        logger.warning(
+                            "Skipping overlapping availability for doctor=%s date=%s existing=[%s,%s] incoming=[%s,%s]",
+                            doc_id,
+                            target_date.isoformat(),
+                            existing_start.strftime("%H:%M:%S"),
+                            existing_end.strftime("%H:%M:%S"),
+                            pattern_start.strftime("%H:%M:%S"),
+                            pattern_end.strftime("%H:%M:%S"),
+                        )
                         total_skipped += 1
-                        overlap_count += 1
                         break
                 else:
                     slot_start_dt = pattern_start
@@ -407,8 +462,16 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
                         candidate_overlaps = False
                         for existing_start, existing_end in day_ranges:
                             if slot_start_dt < existing_end and existing_start < slot_end_dt:
+                                logger.warning(
+                                    "Skipping overlapping generated slot for doctor=%s date=%s slot_start=%s slot_end=%s existing_start=%s existing_end=%s",
+                                    doc_id,
+                                    target_date.isoformat(),
+                                    slot_start_dt.isoformat(),
+                                    slot_end_dt.isoformat(),
+                                    existing_start.isoformat(),
+                                    existing_end.isoformat(),
+                                )
                                 candidate_overlaps = True
-                                overlap_count += 1
                                 break
                         if candidate_overlaps:
                             slot_start_dt = slot_end_dt
@@ -424,12 +487,18 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
                             and booked_start < slot_end_utc
                             for booked_slot_id, booked_start, booked_end in booked_ranges
                         )
-                        is_blocked = is_blackout or booked_overlap
+                        existing_slot = existing_by_doctor[doc_id].get(slot_id)
+                        doctor_inactive = bool(
+                            existing_slot and existing_slot.get("doctor_inactive")
+                        )
+                        is_blocked = is_blackout or booked_overlap or doctor_inactive
                         inactive_reason = (
                             "BLACKOUT"
                             if is_blackout
                             else "BOOKED_OVERLAP"
                             if booked_overlap
+                            else "DOCTOR_CLOSED"
+                            if doctor_inactive
                             else "NONE"
                         )
                         expires_at = start_epoch + (7 * 86400)  # TTL: start_epoch + 7 days
@@ -439,16 +508,19 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
                         item = {
                             "slot_id": slot_id,
-                            "slot_sk": f"{start_epoch}#{consultation_type_id}",
                             "doctor_id": doc_id,
+                            "slot_sk": f"{start_epoch}#{consultation_type_id}",
                             "consultation_type_id": consultation_type_id,
                             "start_time": start_iso,
                             "end_time": end_iso,
                             "capacity": capacity,
-                            "booked_count": 0,
+                            "booked_count": booked_counts.get((doc_id, slot_id), 0),
+                            # Holds live only on existing slots, which keep their own count.
+                            "held_count": 0,
                             "is_active": not is_blocked,
                             "is_blocked": is_blocked,
                             "inactive_reason": inactive_reason,
+                            "doctor_inactive": doctor_inactive,
                             "expires_at": expires_at,
                         }
                         desired_slots[slot_id] = item
@@ -456,7 +528,7 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
                         day_ranges.append((slot_start_dt, slot_end_dt))
                         slot_start_dt = slot_end_dt
 
-    # 4. Reconcile generated slots against DynamoDB without modifying bookings.
+    # 4. Reconcile generated slots against DynamoDB without modifying active reservations.
     for doc_id, (_, _, utc_start, utc_end) in doctor_windows.items():
         existing_by_id = existing_by_doctor[doc_id]
         desired_for_doctor = {
@@ -471,13 +543,16 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 try:
                     slots_table.put_item(
                         Item=item,
-                        ConditionExpression=Attr("doctor_id").not_exists(),
+                        ConditionExpression=Attr("slot_sk").not_exists(),
                     )
                     total_generated += 1
+                    if item["is_active"]:
+                        seats_opened += int(item["capacity"])
                 except ClientError as exc:
                     if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
                         total_skipped += 1
                     else:
+                        logger.exception("Unexpected DynamoDB error writing slot %s", slot_id)
                         raise
                 continue
 
@@ -486,12 +561,14 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 continue
 
             if update_unbooked_slot(
-                doc_id,
-                str(existing["slot_sk"]),
+                existing,
                 is_active=bool(item["is_active"]),
                 is_blocked=bool(item["is_blocked"]),
                 inactive_reason=str(item["inactive_reason"]),
                 capacity=int(item["capacity"]),
+                booked_count=int(item["booked_count"]),
+                held_count=int(item["held_count"]),
+                doctor_inactive=bool(item["doctor_inactive"]),
                 end_time=str(item["end_time"]),
             ):
                 total_updated += 1
@@ -505,8 +582,7 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 total_skipped += 1
                 continue
             if update_unbooked_slot(
-                doc_id,
-                str(existing["slot_sk"]),
+                existing,
                 is_active=False,
                 is_blocked=False,
                 inactive_reason="AVAILABILITY_CHANGED",
@@ -515,17 +591,14 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
             else:
                 total_skipped += 1
 
-    log_info(
-        "slot_materialisation_reconciled",
-        "Slot schedule reconciliation completed",
-        result_count=total_generated,
-        updated_count=total_updated,
-        deactivated_count=total_deactivated,
-        skipped_count=total_skipped,
-        overlap_count=overlap_count,
-        pattern_count=len(patterns),
-        invalid_timezone_count=invalid_timezone_count,
-        invalid_pattern_count=invalid_pattern_count,
+    if seats_opened:
+        record("SlotSeatsOpened", seats_opened)
+    logger.info(
+        "Slot materialisation completed. generated=%d updated=%d deactivated=%d skipped=%d",
+        total_generated,
+        total_updated,
+        total_deactivated,
+        total_skipped,
     )
 
     return {
@@ -540,52 +613,3 @@ def _run_materialisation(event: dict[str, Any], context: Any) -> dict[str, Any]:
             "total_skipped": total_skipped,
         },
     }
-
-
-def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[str, Any]:
-    """Run one materialisation with structured lifecycle and failure logs."""
-    event = event if isinstance(event, dict) else {}
-    correlation_id = get_correlation_id(event, context)
-    token = set_correlation_id(correlation_id)
-    started = datetime.now(timezone.utc)
-    log_info(
-        "slot_materialisation_started",
-        "Slot materialisation started",
-        correlation_id,
-        method="INVOKE",
-        route="slot_materialiser",
-    )
-    try:
-        result = _run_materialisation(event, context)
-        status = int(result.get("statusCode", 500))
-    except Exception as exc:
-        log_exception(
-            "slot_materialisation_failed",
-            "Slot materialisation failed unexpectedly",
-            correlation_id,
-            error_type=type(exc).__name__,
-            error_message="Slot materialisation failed",
-        )
-        result = {
-            "statusCode": 500,
-            "body": {"message": "Slot materialisation failed."},
-        }
-        status = 500
-
-    duration_ms = int(
-        (datetime.now(timezone.utc) - started).total_seconds() * 1000
-    )
-    log_info(
-        "slot_materialisation_finished",
-        "Slot materialisation finished",
-        correlation_id,
-        http_status=status,
-        duration_ms=duration_ms,
-        result_count=(
-            result.get("body", {}).get("total_generated")
-            if isinstance(result.get("body"), dict)
-            else None
-        ),
-    )
-    reset_correlation_id(token)
-    return result
