@@ -36,6 +36,7 @@ from shared.notifications import publish_appointment_notification
 from shared.photos import photo_url
 from shared.slots import (
     get_slot_by_id,
+    get_slots_table,
     local_day_utc_bounds,
     query_doctor_slots,
     release_slot_seat,
@@ -1421,22 +1422,192 @@ def create_blackout(doctor_id: str, body: dict[str, Any]) -> dict[str, Any]:
     return format_response(201, created_blackout)
 
 
-def deactivate_doctor_slot(
+def _slot_interval_utc(slot: dict[str, Any]) -> tuple[datetime, datetime]:
+    try:
+        start = datetime.fromisoformat(str(slot["start_time"]).replace("Z", "+00:00"))
+        end = datetime.fromisoformat(str(slot["end_time"]).replace("Z", "+00:00"))
+    except (KeyError, ValueError) as exc:
+        raise ValueError("This slot has invalid start or end times.") from exc
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    return start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+
+
+def _slot_matches_active_availability(
+    doctor_id: str,
+    slot: dict[str, Any],
+    start_utc: datetime,
+    end_utc: datetime,
+) -> bool:
+    rows = execute_query(
+        """
+        SELECT d.timezone, ap.day_of_week, ap.start_time, ap.end_time
+        FROM consultation_types ct
+        JOIN doctors d ON d.doctor_id = ct.doctor_id
+        JOIN availability_patterns ap
+          ON ap.consultation_type_id = ct.consultation_type_id
+        WHERE ct.consultation_type_id = %s
+          AND ct.doctor_id = %s
+          AND ct.is_active = TRUE
+          AND ap.is_active = TRUE
+        """,
+        (str(slot["consultation_type_id"]), doctor_id),
+    )
+    for pattern in rows:
+        timezone_name = str(pattern.get("timezone") or "UTC")
+        doctor_timezone = timezone.utc if timezone_name == "UTC" else ZoneInfo(timezone_name)
+        local_start = start_utc.astimezone(doctor_timezone)
+        local_end = end_utc.astimezone(doctor_timezone)
+        if (
+            (local_start.weekday() + 1) % 7 == int(pattern["day_of_week"])
+            and local_start.time() >= _time_from_database(pattern["start_time"])
+            and local_end.date() == local_start.date()
+            and local_end.time() <= _time_from_database(pattern["end_time"])
+        ):
+            return True
+    return False
+
+
+def _slot_has_blackout(
+    doctor_id: str,
+    start_utc: datetime,
+    end_utc: datetime,
+) -> bool:
+    rows = execute_query(
+        """
+        SELECT blackout_id
+        FROM blackout_dates
+        WHERE doctor_id = %s
+          AND start_datetime < %s
+          AND end_datetime > %s
+        LIMIT 1
+        """,
+        (
+            doctor_id,
+            end_utc.replace(tzinfo=None),
+            start_utc.replace(tzinfo=None),
+        ),
+    )
+    return bool(rows)
+
+
+def _slot_has_overlapping_appointments(
+    doctor_id: str,
+    slot: dict[str, Any],
+    start_utc: datetime,
+    end_utc: datetime,
+) -> bool:
+    rows = execute_query(
+        """
+        SELECT a.appointment_id
+        FROM appointments a
+        JOIN consultation_types ct
+          ON ct.consultation_type_id = a.consultation_type_id
+        JOIN consultation_catalog catalog
+          ON catalog.consultation_type_id = ct.catalog_type_id
+        WHERE a.doctor_id = %s
+          AND a.appointment_status IN ('PENDING', 'CONFIRMED')
+          AND a.appointment_datetime < %s
+          AND DATE_ADD(
+              a.appointment_datetime,
+              INTERVAL catalog.duration_minutes MINUTE
+          ) > %s
+          AND NOT (
+              a.consultation_type_id = %s
+              AND a.appointment_datetime = %s
+          )
+        LIMIT 1
+        """,
+        (
+            doctor_id,
+            end_utc.replace(tzinfo=None),
+            start_utc.replace(tzinfo=None),
+            str(slot["consultation_type_id"]),
+            start_utc.replace(tzinfo=None),
+        ),
+    )
+    return bool(rows)
+
+
+def update_doctor_slot(
     doctor_id: str,
     slot_id: str,
     body: dict[str, Any],
 ) -> dict[str, Any]:
-    if body.get("is_active") is not False:
-        raise ValueError("A doctor can close a slot by setting is_active to false.")
+    is_active = body.get("is_active")
+    if not isinstance(is_active, bool):
+        raise ValueError("is_active must be true or false.")
     slot = get_slot_by_id(slot_id)
     if not slot or str(slot.get("doctor_id")) != str(doctor_id):
         return format_response(404, {"error": "Slot not found."})
-    entries_removed, offers_removed = deactivate_slot_and_clear_waitlist(slot)
+
+    start_utc, end_utc = _slot_interval_utc(slot)
+    if start_utc <= datetime.now(timezone.utc):
+        return format_response(409, {"error": "Past or started slots cannot be changed."})
+
+    if not is_active:
+        if int(slot.get("booked_count") or 0) > 0:
+            return format_response(
+                409,
+                {"error": "Cancel the appointment first; a booked slot cannot be manually closed."},
+            )
+        entries_removed, offers_removed = deactivate_slot_and_clear_waitlist(slot)
+        return format_response(200, {
+            "message": "Slot closed to new bookings and its waitlist cleared.",
+            "slot_id": slot_id,
+            "waitlist_entries_removed": entries_removed,
+            "offers_removed": offers_removed,
+        })
+
+    if not slot.get("doctor_inactive"):
+        return format_response(
+            409,
+            {"error": "Only a slot previously closed by you can be reactivated."},
+        )
+    if not _slot_matches_active_availability(doctor_id, slot, start_utc, end_utc):
+        return format_response(
+            409,
+            {"error": "This slot is outside your active availability or its consultation type is inactive."},
+        )
+    if _slot_has_blackout(doctor_id, start_utc, end_utc):
+        return format_response(409, {"error": "This slot falls during a blackout."})
+    if _slot_has_overlapping_appointments(doctor_id, slot, start_utc, end_utc):
+        return format_response(409, {"error": "Another appointment overlaps this slot."})
+
+    try:
+        get_slots_table().update_item(
+            Key={
+                "doctor_id": str(slot["doctor_id"]),
+                "slot_sk": str(slot["slot_sk"]),
+            },
+            UpdateExpression=(
+                "SET is_active = :active, is_blocked = :unblocked, "
+                "inactive_reason = :reason, doctor_inactive = :doctor_active"
+            ),
+            ConditionExpression=(
+                "doctor_inactive = :doctor_inactive AND is_active = :inactive"
+            ),
+            ExpressionAttributeValues={
+                ":active": True,
+                ":inactive": False,
+                ":unblocked": False,
+                ":reason": "NONE",
+                ":doctor_active": False,
+                ":doctor_inactive": True,
+            },
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return format_response(409, {"error": "This slot has changed; refresh the schedule and retry."})
+        raise
+
+    trigger_slot_materialisation(doctor_id)
     return format_response(200, {
-        "message": "Slot closed to new bookings and its waitlist cleared.",
+        "message": "Slot reactivated for bookings. Its previous waitlist was not restored.",
         "slot_id": slot_id,
-        "waitlist_entries_removed": entries_removed,
-        "offers_removed": offers_removed,
+        "is_active": True,
     })
 
 
@@ -1863,7 +2034,7 @@ def lambda_handler(event: dict[str, Any] | None, context: Any = None) -> dict[st
         elif route_pattern == "/doctors/me/slots/{id}":
             if not resource_id:
                 return format_response(400, {"error": "Slot ID is required in URL path."})
-            return deactivate_doctor_slot(doctor_id, resource_id, body)
+            return update_doctor_slot(doctor_id, resource_id, body)
 
         elif route_pattern == "/doctors/me/dashboard":
             return get_dashboard(doctor_id)

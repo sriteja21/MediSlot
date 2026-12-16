@@ -80,16 +80,24 @@ def test_slot_close_route_decodes_slot_identifier():
 
 
 def test_doctor_can_close_only_their_own_slot():
+    start = datetime.now(timezone.utc) + timedelta(days=2)
+    slot = {
+        "slot_id": "ct1#1700000000",
+        "doctor_id": "d1",
+        "start_time": start.isoformat(),
+        "end_time": (start + timedelta(minutes=30)).isoformat(),
+        "booked_count": 0,
+    }
     with mock.patch.object(
         doctor,
         "get_slot_by_id",
-        return_value={"slot_id": "ct1#1700000000", "doctor_id": "d1"},
+        return_value=slot,
     ), mock.patch.object(
         doctor,
         "deactivate_slot_and_clear_waitlist",
         return_value=(2, 1),
     ) as close_slot:
-        response = doctor.deactivate_doctor_slot(
+        response = doctor.update_doctor_slot(
             "d1",
             "ct1#1700000000",
             {"is_active": False},
@@ -101,13 +109,102 @@ def test_doctor_can_close_only_their_own_slot():
     close_slot.assert_called_once()
 
 
+def test_doctor_cannot_manually_close_a_slot_with_bookings():
+    slot = {
+        "slot_id": "ct1#1700000000",
+        "doctor_id": "d1",
+        "start_time": (datetime.now(timezone.utc) + timedelta(days=2)).isoformat(),
+        "end_time": (datetime.now(timezone.utc) + timedelta(days=2, minutes=30)).isoformat(),
+        "booked_count": 1,
+    }
+    with mock.patch.object(doctor, "get_slot_by_id", return_value=slot), mock.patch.object(
+        doctor, "deactivate_slot_and_clear_waitlist"
+    ) as close_slot:
+        response = doctor.update_doctor_slot("d1", slot["slot_id"], {"is_active": False})
+
+    assert response["statusCode"] == 409
+    assert "Cancel the appointment first" in json.loads(response["body"])["error"]
+    close_slot.assert_not_called()
+
+
+def test_doctor_can_reactivate_their_manually_closed_slot():
+    start = (datetime.now(timezone.utc) + timedelta(days=3)).replace(
+        hour=10, minute=0, second=0, microsecond=0
+    )
+    end = start + timedelta(minutes=30)
+    slot = {
+        "slot_id": f"ct1#{int(start.timestamp())}",
+        "doctor_id": "d1",
+        "slot_sk": f"{int(start.timestamp())}#ct1",
+        "consultation_type_id": "ct1",
+        "start_time": start.isoformat(),
+        "end_time": end.isoformat(),
+        "doctor_inactive": True,
+        "is_active": False,
+    }
+    pattern = {
+        "timezone": "UTC",
+        "day_of_week": (start.weekday() + 1) % 7,
+        "start_time": "09:00:00",
+        "end_time": "12:00:00",
+    }
+    slots_table = mock.Mock()
+    with mock.patch.object(doctor, "get_slot_by_id", return_value=slot), \
+         mock.patch.object(doctor, "execute_query", side_effect=[[pattern], [], []]), \
+         mock.patch.object(doctor, "get_slots_table", return_value=slots_table), \
+         mock.patch.object(doctor, "trigger_slot_materialisation") as materialise:
+        response = doctor.update_doctor_slot("d1", slot["slot_id"], {"is_active": True})
+
+    body = json.loads(response["body"])
+    assert response["statusCode"] == 200
+    assert body["is_active"] is True
+    update = slots_table.update_item.call_args.kwargs
+    assert update["ExpressionAttributeValues"][":active"] is True
+    assert update["ExpressionAttributeValues"][":doctor_active"] is False
+    assert update["ConditionExpression"] == (
+        "doctor_inactive = :doctor_inactive AND is_active = :inactive"
+    )
+    materialise.assert_called_once_with("d1")
+
+
+def test_doctor_cannot_reactivate_a_manually_closed_slot_during_blackout():
+    start = (datetime.now(timezone.utc) + timedelta(days=3)).replace(
+        hour=10, minute=0, second=0, microsecond=0
+    )
+    slot = {
+        "slot_id": f"ct1#{int(start.timestamp())}",
+        "doctor_id": "d1",
+        "slot_sk": f"{int(start.timestamp())}#ct1",
+        "consultation_type_id": "ct1",
+        "start_time": start.isoformat(),
+        "end_time": (start + timedelta(minutes=30)).isoformat(),
+        "doctor_inactive": True,
+        "is_active": False,
+    }
+    pattern = {
+        "timezone": "UTC",
+        "day_of_week": (start.weekday() + 1) % 7,
+        "start_time": "09:00:00",
+        "end_time": "12:00:00",
+    }
+    slots_table = mock.Mock()
+    with mock.patch.object(doctor, "get_slot_by_id", return_value=slot), \
+         mock.patch.object(doctor, "execute_query", side_effect=[[pattern], [{"blackout_id": "b1"}]]), \
+         mock.patch.object(doctor, "get_slots_table", return_value=slots_table):
+        response = doctor.update_doctor_slot("d1", slot["slot_id"], {"is_active": True})
+
+    assert response["statusCode"] == 409
+    assert "blackout" in json.loads(response["body"])["error"].lower()
+    slots_table.update_item.assert_not_called()
+
+
 def test_doctor_cannot_close_another_doctors_slot():
     with mock.patch.object(
         doctor,
         "get_slot_by_id",
         return_value={"slot_id": "ct1#1700000000", "doctor_id": "other"},
     ), mock.patch.object(doctor, "deactivate_slot_and_clear_waitlist") as close_slot:
-        response = doctor.deactivate_doctor_slot(
+        response = doctor.update_doctor_slot(
             "d1",
             "ct1#1700000000",
             {"is_active": False},
